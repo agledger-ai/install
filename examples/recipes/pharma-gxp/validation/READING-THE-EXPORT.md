@@ -21,7 +21,7 @@ one export per dataset read. This guide is how to verify them and what to read i
     agledger-verify <export>.json --keys verification-keys.json \
         --require-supplied-keys --trust-anchor sha256:<the pin>
 
-The verifier (`@agledger/verify`, 2.1.0 or later) runs offline and needs no route to the
+The verifier (`@agledger/verify`, 3.0.0 or later) runs offline and needs no route to the
 Server. Its first line is one of three:
 
 | First line | Meaning |

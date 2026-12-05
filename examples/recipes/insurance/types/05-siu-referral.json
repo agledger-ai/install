@@ -2,7 +2,7 @@
   "type": "meridian-siu-referral-v1",
   "category": "fraud",
   "displayName": "SIU Referral",
-  "description": "Flag-and-refer to the human Special Investigations Unit. A structurally separate human path: an agent that files this record cannot also settle the flagged claim.",
+  "description": "Flag-and-refer to the human Special Investigations Unit. A structurally separate human path: the engine does not stop an agent that files this record from also settling the flagged claim; that separation is enforced by giving the referring agent and the settling principal distinct keys.",
   "recordSchema": {
     "type": "object",
     "additionalProperties": false,

@@ -20,7 +20,7 @@ subscriptions:
   # QA confirms checkRef names a FULFILLED child before signing; the engine does not.
   # gxp-qa-queue
   - url: https://qa-queue.example.com/agledger
-    signingAlg: ed25519       # vault-signed, offline-verifiable: this is the signature trail
+    signingAlg: ml-dsa-87     # vault-signed, offline-verifiable: this is the signature trail
     eventTypes:
       - record.created
       - record.completion_submitted
@@ -52,7 +52,7 @@ subscriptions:
   # batch record archive or the MES integration that reconciles the two.
   # gxp-batch-records
   - url: https://batch-archive.example.com/agledger
-    signingAlg: ed25519
+    signingAlg: ml-dsa-87
     eventTypes:
       - record.created
       - record.reference_added

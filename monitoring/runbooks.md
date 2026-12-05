@@ -75,15 +75,21 @@ Silence: never. Every firing is a permanent gap in the chain.
 
 ## AGLedgerAuditTrailDropped
 
-A state change committed and the event row recording it did not. `/v1/events` and anything polling
-it are missing rows for the window, while the records themselves are correct.
+A state change committed and the event row recording it did not, or a fire-and-forget writer (an
+auth denial, a rate-limit trip, a peer-auth refusal, a webhook lifecycle change) could not insert its
+`system_audit_log` row. `/v1/events`, `system_audit_log` and anything polling them (SIEM) are missing
+rows for the window, while the records themselves are correct.
 
-Check which of the six counters moved, since they have different causes:
+Check which of the eight counters moved, since they have different causes:
 
 ```promql
-{__name__=~"agledger_(post_commit_callback_failures|federation_outbound_event_persist_dropped|cascading_gate_persist_event_failures|phase2_enqueue_persist_event_failures|federation_forensic_audit_dropped|support_bundle_audit_failures)_total"}
+{__name__=~"agledger_(post_commit_callback_failures|federation_outbound_event_persist_dropped|cascading_gate_persist_event_failures|phase2_enqueue_persist_event_failures|federation_forensic_audit_dropped|support_bundle_audit_failures|system_audit_write_failures|auth_audit_persist_failures)_total"}
 ```
 
+`agledger_system_audit_write_failures_total{event_type}` names the `system_audit_log` event type
+that was lost, for every fire-and-forget writer; `agledger_auth_audit_persist_failures_total{event}`
+is the same loss for the `auth.*` rows, so an auth row that fails moves both. The log line is
+`Failed to write system_audit_log entry`, with the event type, actor and target of the lost row.
 Then the API and worker logs for the write error behind it.
 
 Do: these are all post-commit paths, so the database was reachable enough to commit and not to
@@ -657,7 +663,8 @@ curl -sS -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/v1/admin/vault/
 and take a database backup before any remediation.
 
 Each entry under `brokenRecords` (and `globalChains.brokenChains`) names the break at `brokenAt` and
-`reason`. An entry that also carries `firstFinding` has an earlier key-window or unsupported-algorithm
+`reason`. A chain this host could not check is not there: it is under `uncheckedRecords` (or
+`globalChains.uncheckedChains`) and is not a finding. An entry that also carries `firstFinding` has an earlier key-window or unsupported-algorithm
 entry, which is what an offline verifier reports first; the break that matters is still the one at
 `brokenAt`. A `reason` of `signing_key_unanchored` means the entry was signed by a key no key
 statement links to a key held outside the database: a row written into `vault_signing_keys`
@@ -792,6 +799,34 @@ Turning anchoring off stops the retries and this alert; the queue is kept, and i
 anchoring is back on.
 
 Silence: while a known store outage is being fixed. Never otherwise.
+
+## AGLedgerScittAnchorsStalled
+
+An org's SCITT log has failed to anchor or settle its newest signed tree head in several checkpoint
+runs in a row. Registrations still succeed and their receipts are valid; what is missing is the
+anchor in the bucket, the evidence outside the database for the log's newest heads.
+
+Check which orgs and why:
+
+```promql
+max(agledger_scitt_anchor_stalled_logs)
+sum by (outcome) (increase(agledger_scitt_anchor_upload_total[6h]))
+```
+
+```sql
+SELECT org_id, anchored_tree_size, consecutive_failures, last_failure_at, last_failure
+  FROM scitt_anchor_cursor WHERE consecutive_failures > 0 ORDER BY last_failure_at DESC LIMIT 10;
+```
+
+Do: `last_failure` names it. A store error (credentials, bucket policy, IAM on the `scitt-anchors/`
+prefix) is fixed the way AGLedgerVaultAnchorsNotLanding is, and the next run anchors. A FORK or
+REWOUND is an anchor in the bucket this database's log disagrees with: it is recorded as a rewind
+detection and refuses chain writes until an operator acknowledges it, after which the next run
+anchors the head again. A high `junk` or `unverified_head` count means objects under the prefix, or
+rows in `scitt_tree_heads`, that this Server did not sign; they are skipped and do not stall a log
+on their own.
+
+Silence: while a known store outage is being fixed, or a recorded fork is being investigated.
 
 ## AGLedgerChainWritesRefused
 
@@ -1034,7 +1069,8 @@ Silence: yes, for parked rows outside the job's window. A day at a time otherwis
 Terminal records that should have federated and have no outbound delivery row at all are waiting
 for the zero-row recovery sweep, and the oldest has used more than half of the recovery horizon
 (`AGLEDGER_FEDERATION_ZERO_ROW_HORIZON_MINUTES`). A record older than the horizon leaves the sweep's
-window and never reaches its peers, with nothing else to re-drive it.
+window, and from then only an operator re-send (`POST /federation/v1/admin/peers/{peerHubId}/resend`,
+once per peer) reaches its peers with it.
 
 Check how old, and whether the sweep is filling its batch:
 
@@ -1050,7 +1086,9 @@ raise `AGLEDGER_FEDERATION_ZERO_ROW_BATCH_SIZE`. A zero-row candidate is a crash
 commit and its outbound write, so a steady supply of them means a worker that keeps dying mid-publish:
 read the worker's restarts and its log before raising anything.
 
-Silence: no. A record past the horizon is lost to its peers.
+Silence: no. A record past the horizon reaches its peers only by a re-send. To find them: for each
+peer, `POST /federation/v1/admin/peers/{peerHubId}/resend` with `{"dryRun":true}` lists the records
+with no leg to it (`basis: missing_leg`), and the same call without `dryRun` sends them.
 
 ## AGLedgerFederationDeadLettered
 
@@ -1067,52 +1105,88 @@ curl -sS -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/federation/v1/a
 Do: the recovery sweep re-enqueues entries automatically after a cooldown, every ten minutes, so a
 transient peer outage drains on its own. Entries older than 24 hours are left for manual triage
 because they usually reflect a peer config change: a rotated signing key, a moved endpoint, a revoked
-peering. Fix the peer record, then redrive:
+peering. `?peerHubId=` narrows the listing to one peer. Fix the peer record, then redrive that peer's
+entries only, so a peer that is still down keeps its own:
 
 ```bash
-curl -sS -X POST -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/federation/v1/admin/dlq/recover"
+curl -sS -X POST -H "Authorization: Bearer $AGLEDGER_KEY" -H 'Content-Type: application/json' \
+  -d "{\"peerHubId\":\"$PEER_HUB_ID\"}" "$AGLEDGER_URL/federation/v1/admin/dlq/recover"
 ```
 
-Silence: through a known peer maintenance window.
+An entry that must never reach the peer is discarded instead: `GET /federation/v1/admin/dlq/{id}` reads
+it, and `POST /federation/v1/admin/dlq/{id}/discard` gives its leg up as `operator_discarded` with a
+`federation.dlq_discarded` audit row naming you.
+
+Silence: no. For planned maintenance on a peer, pause it first
+(`POST /federation/v1/admin/peers/{peerHubId}/pause`): its legs are held in the queue without spending
+retries, so a held leg does not dead-letter (a delivery already in flight when the pause commits
+completes or fails as usual). `POST /federation/v1/admin/peers/{peerHubId}/resume` ends the hold and changes nothing in the queue:
+each held leg is delivered, in its record's own order, as its hold ends, within 300 seconds of the resume
+(longer only where the worker's release hold-off is, which grows with `DATABASE_STATEMENT_TIMEOUT_MS`). Messages from
+the peer are still accepted while it is paused. Resume before
+rolling back to a release that does not know the paused status: such a release gives a paused peer's
+held legs up as `peer_inactive` and answers its messages 401. The pause refuses with 409 only when it can
+see a process of another version attached at that moment (it reads each process's `application_name`,
+so not one whose DATABASE_URL sets its own), and nothing checks again after the pause.
 
 ## AGLedgerFederationDeliveriesGivenUp
 
 Dead-lettered federation legs first failed more than a day ago, so the recovery sweep has stopped
-re-enqueueing them. A leg here reaches its peer only through a manual recover, and pg-boss deletes a
-dead-lettered job 14 days after it dead-lettered; after that the peer never gets it, and nothing
-records that it did not.
+re-enqueueing them. A leg here reaches its peer only through a manual recover or a re-send. The DLQ
+sweep gives it up 13 days after it dead-lettered: it marks the leg `abandoned` with reason
+`dlq_retention`, appends a `FEDERATION_DELIVERY_FAILED` entry with `abandoned: true` to the record's
+chain, writes a `federation.leg_abandoned` system audit row, and removes the dead letter, a day before
+pg-boss deletes it 14 days after it dead-lettered. The leg stays listed after that, and the record can
+still be re-sent. Each 10-minute sweep run gives up dead letters for up to 120 seconds, oldest first,
+draining until none is eligible; that is one transaction and one chain append per leg, so the day of
+margin is 144 runs of that budget. A dead letter whose body names no leg is stepped past and left for
+pg-boss.
 
 Check how many, and which peers:
 
 ```promql
 max by (sweep) (agledger_federation_dlq_jobs)
 max(agledger_federation_dlq_oldest_first_failure_age_seconds) / 3600
+sum by (reason) (increase(agledger_federation_legs_abandoned_total[1d]))
 ```
 
 ```bash
 curl -sS -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/federation/v1/admin/dlq"
+curl -sS -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/federation/v1/admin/legs"
 curl -sS -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/federation/v1/admin/peers"
 ```
 
-Each listed job carries `peerHubId`, `kind`, `firstFailedAt`, and the leg's `attempts` and `lastError`. A day of failure is almost always
-the peer's configuration rather than an outage: a rotated signing key, a moved endpoint, a revoked
-peering.
+Each DLQ job carries `peerHubId`, `kind`, `firstFailedAt`, and the leg's `attempts` and `lastError`.
+`/federation/v1/admin/legs` lists every failed leg, dead-lettered or not, with its `reason`,
+`abandoned`, `recordStatus` and `peerStatus`. A paused peer's dead letters are not given up at the end of their retention:
+the sweep moves them back to the queue, where they are held until the peer is resumed. A day of failure is almost always the peer's
+configuration rather than an outage: a rotated signing key, a moved endpoint, a revoked peering.
 
-Do: fix the peer, then redrive. Preview first with `dryRun`, which moves nothing and counts the eligible legs in `inspected`:
+Do: fix the peer. If its peering changed (a new key or URL), re-peer it under the same instance id:
+revoke, `DELETE /federation/v1/admin/peers/{peerHubId}`, mint a token, and have its operator run the
+handshake. Then re-send. A re-send rebuilds each record's current state and latest Settlement Signal
+with a fresh window, so it reaches records whose dead letter is gone, records whose signal expired,
+and records that finished while the peer was revoked. Preview first:
 
 ```bash
 curl -sS -X POST -H "Authorization: Bearer $AGLEDGER_KEY" -H 'Content-Type: application/json' \
-  -d '{"dryRun":true}' "$AGLEDGER_URL/federation/v1/admin/dlq/recover"
-curl -sS -X POST -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/federation/v1/admin/dlq/recover"
+  -d '{"dryRun":true}' "$AGLEDGER_URL/federation/v1/admin/peers/$PEER_HUB_ID/resend"
+curl -sS -X POST -H "Authorization: Bearer $AGLEDGER_KEY" -H 'Content-Type: application/json' \
+  -d '{}' "$AGLEDGER_URL/federation/v1/admin/peers/$PEER_HUB_ID/resend"
 ```
 
-A redriven leg keeps its first-failure time, so one that fails again comes straight back here
-rather than getting another day of automatic retries. The recover reaches only legs that first
-failed within the last 30 days. One older than that stays counted here, `dryRun` reports nothing to
-move, and it waits in the DLQ until pg-boss deletes it: record which peer and record it was for from
-the listing, and reconcile with the peer by hand.
+Repeat with the response's `nextCursor` while `hasMore` is true. Items answered `skipped` say why:
+`leg_in_flight` is already on its way, `up_to_date` needs nothing. A peer that came back under a new
+instance id has no history on this Server: pass `"since"` with the instant from which it is owed
+records, and read the dry run before sending.
 
-Silence: while a peer that is being decommissioned is removed. Its legs will never land.
+`POST /federation/v1/admin/dlq/recover` still replays dead letters as they were sent, which is right
+for a transient outage; prefer the re-send once a leg is older than the signal window, since a
+replayed signal past its window is rebuilt anyway. The recover reaches only legs that first
+failed within the last 30 days; the re-send has no such bound.
+
+Silence: while a peer that is being decommissioned is removed. Its legs will never land; discarding
+their entries (`POST /federation/v1/admin/dlq/{id}/discard`) records that and clears the count.
 
 ## AGLedgerFederationSchemaDigestMismatch
 
@@ -1154,8 +1228,10 @@ receiver never got them, and nothing retries a dead-lettered delivery: each stay
 - `secret_missing`, `secret_undecryptable`, `signing_key_missing`: this Server could not sign
   the delivery.
 
-`paused` and `subscription_inactive` dead-letter too, and are left out of this alert. A pause is the
-operator's choice. A subscription is inactive after a delete, a provisioning prune, or the engine
+`paused`, `owner_deactivated` and `subscription_inactive` dead-letter too, and are left out of this
+alert. A pause is the operator's choice, and so is deactivating the agent or Org that owns a
+subscription (`owner_deactivated` is a delivery that was already queued when it happened; new events
+for that subscription are not queued at all). A subscription is inactive after a delete, a provisioning prune, or the engine
 deactivating it, which follows a `gone` or `circuit_open` dead letter this alert has already fired
 on.
 
@@ -1180,7 +1256,9 @@ curl -sS -X POST -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/v1/admi
 ```
 
 An entry whose subscription is inactive is refused on retry (422, `allowedActions: ["discard"]`),
-and `retry-all` leaves it in place and counts it in `skippedInactive`. The listing marks it
+and `retry-all` leaves it in place and counts it in `skippedInactive`. An entry whose subscription's
+owning agent or Org is deactivated is refused the same way until the owner is reactivated, and
+`retry-all` counts it in `skippedOwnerDeactivated`. The listing marks it
 `subscriptionActive: false`. It counts in `agledger_webhook_dlq_entries`, and keeps
 `GET /v1/admin/system-health` degraded, until it is discarded or its subscription is active again
 (a provisioning reload reactivates one its directory still declares, after which it retries):
@@ -1410,6 +1488,86 @@ path or something terminating backends on a timer is the case this rule is writt
 
 Silence: through a planned failover.
 
+## AGLedgerDatabaseSizeHigh
+
+The database is larger than the line set in `DATABASE_SIZE_ALERT_GB` (GB of 10^9 bytes), and has
+been for 30 minutes. The chain, records, events, webhook deliveries and the system audit log are kept
+forever by design, so the database only grows; a full volume stops every write, the chain included.
+
+The Server cannot see the size of the disk, volume or storage allocation it lives on, so it does not
+alert on "almost full" by itself. Set the line yourself, below what the volume holds, with room for
+the growth you see in a week or two: `DATABASE_SIZE_ALERT_GB=400` in `compose/.env` on Compose, or
+`--set database.sizeAlertGb=400` on the chart.
+Unset or 0 publishes no threshold and the rule never fires. `GET /v1/admin/system-health` reports
+the same condition as a degraded reason.
+
+Check where the growth is, and how fast:
+
+```promql
+max(agledger_database_size_bytes)
+max by (relation) (agledger_database_relation_size_bytes)
+deriv(max(agledger_database_size_bytes)[1d:1h]) * 86400
+```
+
+`relation` is one of the tables that only grow (`audit_vault`, `events`, `records`,
+`scitt_entries`, `system_audit_log`, `webhook_deliveries`); the rest of the database size is
+everything else, pg-boss's own tables among it.
+
+Do: grow the storage (an RDS or Aurora allocation, the PVC under the bundled PostgreSQL, the
+Compose volume's disk) before it fills, then raise `DATABASE_SIZE_ALERT_GB` to the new line. A sudden
+step in `agledger_database_relation_size_bytes{relation="webhook_deliveries"}` or `events` is a
+workload change worth asking about; a jump in the total with no table moving is often bloat that
+`VACUUM` has not yet reclaimed.
+
+Silence: only while the storage change is in flight. Raising the line without growing the storage
+moves the alert, not the disk.
+
+## AGLedgerBackupStale
+
+The Server runs on the bundled PostgreSQL, which keeps no point-in-time recovery, and the last
+backup recorded in its database completed longer ago than `BACKUP_MAX_AGE_HOURS` (default 36).
+`deploy/scripts/backup.sh`, the chart's backup CronJob and its pre-upgrade backup Job each record
+a backup once its archive is written (and, with `backup.s3`, uploaded), and only then. Two things
+read this way: a schedule that stopped succeeding (every run since the last recorded one failed, or
+none ran), and a database restored from an archive, which carries the record of the backup taken
+before that archive.
+Backups taken any other way (volume snapshots, a hand-run `pg_dump`) are not recorded.
+
+Check: the last run's output. On Compose, `journalctl` or the cron mail for `backup.sh`. On the
+chart, the backup CronJob and its Jobs carry the release's instance label and component `backup`:
+
+```bash
+SEL="app.kubernetes.io/instance=<release>,app.kubernetes.io/component=backup"
+kubectl get cronjob,job -n "$NS" -l "$SEL"
+kubectl logs -n "$NS" -l "$SEL" --tail=50
+```
+
+A run that finished but logged `the database did not record it` kept its archive; the record write
+failed, and the same line names why, after the colon. `GET /v1/admin/system-health` reports the record as
+`backup`.
+
+Do: take a backup now (`./scripts/backup.sh` on Compose, or on the chart
+`kubectl create job -n "$NS" backup-now --from="$(kubectl get cronjob -n "$NS" -l "$SEL" -o name)"`),
+then fix whatever stopped the schedule. The alert resolves once a backup records itself.
+
+Silence: never while the data matters. If backups are taken some other way, set
+`BACKUP_MAX_AGE_HOURS=0` (`backup.maxAgeHours: 0` on the chart), which turns the warning off.
+
+## AGLedgerBackupNeverTaken
+
+The Server runs on the bundled PostgreSQL and no backup of it is recorded, more than
+`BACKUP_MAX_AGE_HOURS` after the database could first take one: its install, or the upgrade onto the release
+that records backups (the pre-upgrade backup ran before the record existed). No packaging schedules
+a backup by default.
+
+Do: on Compose run `./scripts/backup.sh` and schedule it (cron or a systemd timer); on the chart
+set `backup.cronJob.enabled=true` with a destination (`backup.persistence.enabled=true`,
+`backup.persistence.existingClaim`, or `backup.s3.enabled` with `backup.s3.bucket`). After a
+restore the record is what the restored dump carried, which is the backup completed before that
+archive was taken, or none.
+
+Silence: as for `AGLedgerBackupStale`.
+
 ## AGLedgerQueueBacklogGrowing
 
 A pg-boss queue has held more than 1000 jobs ready to run and not taken for fifteen minutes. Either
@@ -1457,6 +1615,32 @@ slot for an abandoned handler takes no new work on that slot, so a steady rate h
 queue the way a missing worker does.
 
 Silence: never. One firing is a defect report.
+
+## AGLedgerWorkerJobClaimLapsed
+
+A worker finished a job (`step="complete"`) or failed it (`step="fail"`) after its claim on that
+attempt had lapsed. The job ran past its queue's `expireInSeconds`, or the worker missed the job's
+heartbeat, and pg-boss had already retried it, so the settle changed nothing and the newer attempt
+settles itself. No state is corrupted by the settle, but the job's work ran on more than one
+attempt: a webhook or federation leg was sent twice, a sweep ran twice.
+
+Check which queue and how often:
+
+```promql
+sum by (queue, step) (increase(agledger_worker_job_settle_lapsed_total[1h]))
+```
+
+```text
+kubectl logs deploy/agledger-worker | grep 'after their claim lapsed\|after its claim lapsed'
+```
+
+Do: the usual cause is a worker starved of CPU or event-loop time, so heartbeats are late and long
+jobs outlast the expiry. Check `AGLedgerEventLoopLagging` and the worker's CPU limit, and
+`AGLedgerWorkerHandlerOverrun` for the same queue. A worker paused by its node (a long GC, a
+throttled container, a suspended VM) produces a burst of these once it resumes.
+
+Silence: a single burst after a known pause of the worker is safe to let resolve. A steady rate is
+duplicate work on every job, which receivers deduplicate only by the event or message id.
 
 ## AGLedgerWorkerJobsFailing
 
@@ -1837,7 +2021,9 @@ Do: if `/health` answers, this is a scrape problem rather than an outage. The us
 changed service name in the scrape config, a `METRICS_AUTH_TOKEN` that no longer matches, and a
 NetworkPolicy that no longer admits Prometheus. If `/health` does not answer, read the API log for a
 boot failure: a missing `VAULT_SIGNING_KEY`, a missing `AGLEDGER_EXTERNAL_URL` and a database that
-refuses SSL all fail fast in production by design.
+refuses SSL all fail fast in production by design. So does an `AGLEDGER_EXTERNAL_URL` that is not
+the issuer the database recorded (`API not started:` or `Worker not started:` followed by both
+values): set it back to the recorded value, or follow the change procedure in deploy/README.md.
 
 Silence: through a planned API outage, and only with the worker still scraped.
 

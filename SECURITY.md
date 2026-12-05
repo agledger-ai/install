@@ -141,7 +141,7 @@ flagged image never reaches the registry:
 - **Boot gate**, on both arches: the image runs migrations against a real PostgreSQL
   and must serve `/health`, `/llms.txt` and `/v1/verification-keys`.
 - **FIPS boot gate**, on amd64: the same image boots with the base image's FIPS
-  provider active and must serve on the ES256 signing path, start the worker, write a
+  provider active and must serve on the ES384 signing path, start the worker, write a
   record and verify that record's chain, refuse federation keys, and refuse to boot with `AGLEDGER_FIPS=true` and no active provider. This gate
   tests provider behaviour rather than arch parity, which the boot gate above
   already covers on both arches.
@@ -268,14 +268,15 @@ Two custody options, chosen per install:
   is in the container's environment and in whatever Secret or file supplied it, and anyone who can
   read either can sign as this Server.
 - **AWS KMS** (`VAULT_SIGNING_KEY_KMS_ARN`; on Helm, `signing.kmsKeyArn`). The private half is a
-  non-exportable ECC_NIST_P256 key in KMS. The Server fetches the public half at boot, registers it
+  non-exportable ML_DSA_87 key in KMS (ECC_NIST_P384 on a FIPS install). The Server reads the key spec and fetches the public half at boot, registers it
   in `vault_signing_keys` under the same fingerprint scheme as a local key, and every signature is
   one KMS `Sign` call: chain entries, checkpoints, Receipts, the DSSE attestation bundle, SCITT tree
   heads, RFC 9421 webhook deliveries and ephemeral-certificate JWS all take the KMS key; no signing
   site keeps a local one. Who can sign as this Server is then the KMS key policy and CloudTrail
-  records every use. KMS signs no Ed25519, so this is an ES256 chain and takes the same
-  `AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true` opt-in as a local ES256 key; upgrade the verifiers
-  first.
+  records every use. An ECC_NIST_P256 key no longer signs entries; it can be
+  `VAULT_SIGNING_KEY_PREVIOUS_KMS_ARN`, signing the succession that admits its replacement. Every
+  verifier needs the `@agledger/verify` release the key's `minVerifierVersion` names at
+  `/v1/verification-keys`; upgrade them first.
 
 What KMS custody changes operationally, and what it does not:
 

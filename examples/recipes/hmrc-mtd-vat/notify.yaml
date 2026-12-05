@@ -21,7 +21,7 @@ subscriptions:
   # receipted return.
   # vat-filing-ops
   - url: https://vat-filing-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created               # an obligation, prepared return, receipt, or gate opened
       - record.completion_submitted  # the preparer submitted figures or the declaration
@@ -35,7 +35,7 @@ subscriptions:
   # legal declaration, rendered before the irreversible POST /returns fires.
   # vat-declarations
   - url: https://declaration-queue.example.com/agledger
-    signingAlg: ed25519       # vault-signed, offline-verifiable: the statutory audit trail
+    signingAlg: ml-dsa-87     # vault-signed, offline-verifiable: the statutory audit trail
     eventTypes:
       - record.created
       - record.completion_submitted  # a return awaits the officer's declaration
@@ -50,7 +50,7 @@ subscriptions:
   # keeps the taxpayer's proof of filing.
   # vat-receipts-penalties
   - url: https://tax-archive.example.com/agledger
-    signingAlg: ed25519       # offline-verifiable deliveries for the legally-operative artifact
+    signingAlg: ml-dsa-87     # offline-verifiable deliveries for the legally-operative artifact
     eventTypes:
       - record.created               # a receipt or penalty observation notarized
     recordTypes:

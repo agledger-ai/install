@@ -98,7 +98,7 @@ A rejected environment gate concludes the run `failure` (not `cancelled`); key t
   default (the engine refuses that override only on a type with no gate rules); the
   orchestrator must not do either on the gated types. GitHub's native SoD
   (author-cannot-self-approve 422; environment `prevent_self_review`) is an independent
-  second line: this is the one vertical where the SoR is stricter than the notary, and both
+  second line: this is the one vertical where the SoR is stricter than the ledger, and both
   lines are worth keeping on.
 
 ## Lessons for implementers
@@ -113,12 +113,12 @@ point, not a gap. The SoR-computed truth arrives separately in `ci-conclusion-v1
 the same `headSha`, so a divergence (agent claimed tests passed, CI concluded `failure` on
 the same commit) is provable from the chain. `changeClass` is an agent-attested claim; a
 CI-side path check is the cross-check for misclassification (an application change claimed
-as docs to reach a lighter review lane). AGLedger holds the claims and the renderings; it
-does not judge either.
+as docs to reach a lighter review lane). AGLedger signs both the claims and the renderings
+into the chain; weighing one against the other is your reviewers' call.
 
 For anything an auditor relies on, read `GET /v1/records/{id}/audit-export` (or pass
 `?integrity=true`), not the plain `GET /v1/records/{id}` body. The plain read is a
-rewritable projection; the export offline-verifies (Ed25519 / COSE) against the public key
+rewritable projection; the export offline-verifies (COSE_Sign1) against the public key
 from `GET /v1/verification-keys`, with no AGLedger code in the loop.
 
 ### GitHub quirks that shape the wiring
@@ -183,7 +183,7 @@ If the gate is live (the performer accepted), the performer submits the proposal
 `POST /v1/records/{id}/verdict`; a `delivery-outcome-v1` with `outcomeKind: merge-declined`
 then closes the chain. If the gate never left PROPOSED (for example the performer cannot
 accept), the principal cancels with the full decision in `reason`: the text lands inside
-the Ed25519-signed state-change entry, so the denial is still attributable and
+the signed state-change entry, so the denial is still attributable and
 tamper-evident. Either way, close the chain with the outcome record pointing
 `authorizedRef` at the gate.
 

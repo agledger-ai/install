@@ -76,7 +76,7 @@ spec:
               protocol: TCP
           envFrom:
             - configMapRef:
-                name: {{ include "agledger.fullname" . }}
+                name: {{ include "agledger.runtimeConfigMap" . }}
             - secretRef:
                 name: {{ include "agledger.secretName" . }}
             {{- with .Values.extraEnvFrom }}

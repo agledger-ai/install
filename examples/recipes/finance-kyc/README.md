@@ -13,9 +13,9 @@ applicant. ("Keystone" is a sample bank; rename the types to whatever you like.)
 hash-chained, and tamper-evident) with an engine verdict (the score band) or a human
 verdict (the analyst or officer). AGLedger notarizes what the screening engine
 returned and holds the analyst's and officer's verdicts; the screening engine and the
-principals are the deciders. It does not decide whether a name is *really* a sanctions
-match or whether a customer *should* be onboarded; it is a notary, not the screening
-engine and not the compliance officer.
+principals are the deciders. Whether a name is *really* a sanctions match, and whether
+a customer *should* be onboarded, are their calls; AGLedger signs each one into the
+record.
 
 This recipe was built and exercised against OpenSanctions, a production OFAC / EU /
 UN / PEP screening engine (yente), driving real screening matches, so the gate
@@ -91,11 +91,13 @@ rendered against, and it is what ongoing / perpetual re-screening references.
    that records a SAR was filed must also record the customer notice suppressed
    (`sarFiled ⇒ customerNoticeSuppressed==true`), and a `keystone-regulatory-report-v1`
    of type SAR must affirm the prohibition (`reportType=SAR ⇒
-   tippingOffProhibited==true`). A record that claims a SAR while leaving the customer
-   notice un-suppressed is rejected. The schema enforces consistency; the deployment
+   tippingOffProhibited==true`). A completion that claims a SAR while leaving the customer
+   notice un-suppressed is a 201 completion carrying `structuralValidation: INVALID` (the record
+   still reads `ACTIVE`, and `record.completion_invalid` is the event);
+   the same rule on a `keystone-regulatory-report-v1` is a create-time 4xx. The schema enforces consistency; the deployment
    wires the detective cross-checks, and an agent's honesty about whether a SAR was
-   actually filed is the notary boundary; the record is signed and attributed, so it
-   is catchable in audit.
+   actually filed is outside what the record attests; the record is signed and
+   attributed, so it is catchable in audit.
 
 ## Two-tier separation of duties
 
@@ -108,7 +110,7 @@ refuses the verdict from a performer who is not the principal, but it accepts a 
 where one identity is both principal and performer: that record carries
 `selfPrincipal: true`, so a reader can see it. Separation within a record and across
 tiers (L1 distinct from L2 across records) is wired by the deployment through key
-assignment, and the notary attributes every verdict so the chain shows who decided what.
+assignment, and the ledger attributes every verdict so the chain shows who decided what.
 
 ## The inverted notice (no tipping off)
 
@@ -125,7 +127,7 @@ receive. A subscription that lists `recordTypes` never receives a record event f
 type it does not list, and the Server applies that filter when it resolves
 subscriptions for the event, so it holds whatever the receiver does with the payload.
 A typed subscription is therefore the mechanism that keeps SAR events off a general
-channel. `notify.yaml` wires the regulator channel (SAR / OFAC, ed25519-signed) to
+channel. `notify.yaml` wires the regulator channel (SAR / OFAC, vault-signed) to
 `recordTypes: [keystone-regulatory-report-v1]` and the customer channel (ECOA + FCRA)
 to `recordTypes: [keystone-adverse-action-notice-v1]`, so a SAR `record.created` is
 never delivered to the subject's channel at all. A subscription that omits

@@ -2,11 +2,11 @@
 """
 Lineage-coherence checker for the Agent Work Context recipe.
 
-The server notarizes checkpoints; it does NOT judge their lineage claims
+The server notarizes checkpoints and signs their lineage claims as written
 (notarize-only by design). supersedesRecordId is a first-class signed record
 field, so the engine does resolve the target and refuses a create naming a
-record that does not exist in your org. What it deliberately does not judge is
-whether the lineage makes sense for THIS recipe, so all of the following land
+record that does not exist in your org. Whether the lineage makes sense for
+THIS recipe is this tool's question, not the engine's, so all of the following land
 as 201s and verify clean offline: two checkpoints superseding the same head (a
 fork, e.g. two sessions resuming concurrently), one naming a checkpoint under a
 DIFFERENT root, a checkpoint that supersedes nothing when it should have, and a

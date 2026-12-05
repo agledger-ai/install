@@ -7,9 +7,11 @@ into your own Server and reshaped to your carrier's process and systems of recor
 ("Meridian" is a sample carrier; rename the types to whatever you like.)
 
 **What AGLedger does here:** it records each step's intent and outcome (attributed,
-hash-chained, and tamper-evident) and holds the verdict on the settlement. It is a
-notary, not an adjudicator: it does not judge whether a fraud score, damage estimate,
-or payout is *correct*; it records what was decided, by whom, and when.
+hash-chained, and tamper-evident) and holds the verdict on the settlement. Whether a
+fraud score, damage estimate, or payout is *correct* is the carrier's call: the fraud
+score and the estimate are recorded as their producers stated them, and on the payout
+the Gate applies the authority rules you registered or your reviewer renders the
+verdict. AGLedger signs what was decided, by whom, and when into the record.
 
 This recipe was shaped by running the full pipeline cold across multiple agent
 models, at scale, on live cloud infrastructure (with live Notify delivery and
@@ -28,11 +30,11 @@ are prescriptive gates whose output has to conform.
 | 02 | `meridian-coverage-check-v1` | notarize-only | Coverage determination; a denial requires both a factual and legal basis (`if determination=denied then …`). |
 | 03 | `meridian-damage-assessment-v1` | notarize-only | Property/vehicle loss estimate, method, and evidence reference. |
 | 04 | `meridian-fraud-score-v1` | notarize-only | Fraud score; an SIU referral requires red flags + a referral reference (`if referSIU=true then …`). |
-| 05 | `meridian-siu-referral-v1` | notarize-only | Flag-and-refer to the human SIU; the referring agent cannot also settle the claim. |
+| 05 | `meridian-siu-referral-v1` | notarize-only | Flag-and-refer to the human SIU; the engine does not stop the referring agent settling, so give it and the settling principal distinct keys. |
 | 06 | `meridian-authority-band-v1` | **auto-gate** | The **engine** decides if the proposed amount is within the band ceiling. FULFILLED = within authority; FAILED = over → escalate. |
 | 07 | `meridian-settlement-decision-v1` | **principal-gate** | The human-verdict override path, entered only when the band check FAILED (or a flag forces review). |
 | 08 | `meridian-settlement-outcome-v1` | notarize-only | Terminal posted outcome + system-of-record reference + downstream notify targets. |
-| 09 | `meridian-reserve-v1` | notarize-only | Claim reserve (evolving ultimate-cost estimate) with amount/type/basis; history via `supersedesRef`. |
+| 09 | `meridian-reserve-v1` | notarize-only | Claim reserve (evolving ultimate-cost estimate) with amount/type/basis; `supersedesRef` is a criteria field the client follows to find the current reserve (the engine does not read it). |
 | 10 | `meridian-injury-assessment-v1` | notarize-only | Bodily-injury counterpart to `03`: a medical-specials / future-medical / lost-wages / general-damages buildup. |
 
 Beyond the linear spine, the types model **multi-exposure** claims (one accident,

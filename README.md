@@ -81,10 +81,66 @@ helm install agledger oci://registry-1.docker.io/agledger/agledger-chart \
 Reference values: `helm/agledger/values.yaml`. Or run `./scripts/helm-install.sh` for a guided install that generates secrets and produces a values file. It defaults to the Docker Hub chart and image; `--chart` takes an `oci://` reference on your own registry or a local `.tgz` from `helm pull`, and `--image` takes your mirror, so the guided path works inside an enclave. It says on such a run that it verified nothing, because a release signature is an OCI referrer on Docker Hub and does not travel with a mirrored copy. See [air-gap/README.md](air-gap/README.md).
 
 `config.externalUrl` is required. It becomes `AGLEDGER_EXTERNAL_URL`, the issuer signed into every
-record, receipt and certificate, and it is permanent: rows already written keep the issuer they were
-signed with, so changing it later splits the chain rather than correcting it. A production render
-that supplies neither this nor an ingress host is refused rather than defaulted. For a single node
-with no domain, set it to `https://localhost` yourself.
+record, receipt and certificate. A production render that supplies neither this nor an ingress host
+is refused rather than defaulted. For a single node with no domain, set it to `https://localhost`
+yourself. A loopback issuer boots in production and is warned about at load, in the startup banner
+and in preflight, since no verifier or peer on another machine can reach the host it names.
+
+**The issuer is recorded, and changing it is a procedure.** Rows already written keep the issuer they
+were signed with. The database records the value its first boot ran with (`server_identity.issuer`;
+`GET /v1/admin/issuer` reads it), and every API and worker boot compares its own value against it as
+an exact string. A pod or container configured with anything else, including a changed
+`ingress.hosts[0]` while `config.externalUrl` is unset, refuses to start and logs both values with
+the two ways forward. The checks ahead of that: `helm upgrade` refuses at render an upgrade whose
+derived value differs from the one the running pods' ConfigMap carries (bundled or external database
+alike, before any hook or pod moves), unless `issuerChange.confirmedUrl` names exactly the new value.
+The chart cannot see the database, so that value confirms either an announced change or a revert to
+the issuer the database records: after a restore into a release configured for another URL, or after
+an upgrade whose pods refused to boot, set `config.externalUrl` and `issuerChange.confirmedUrl` both
+to the recorded issuer, no announcement needed. The chart's preflight Job (external database),
+`install.sh` and `upgrade.sh` run preflight's `issuer` check before anything starts or stops.
+
+The chart writes the release's configuration twice. The ConfigMap named after the release is a
+pre-install/pre-upgrade hook that the migration and preflight Jobs read, and it is rewritten before
+they run. `<release fullname>-runtime` is what the API, worker and post-restore pods read, and Helm
+writes it only once every hook has passed. An upgrade a hook refuses therefore leaves the running
+pods' configuration as it was, and a pod rescheduled after the refusal starts under it; the hook copy
+keeps the refused values until the next upgrade rewrites it. On an external database the backup, the
+migration and the preflight are hooks. On bundled Postgres only the backup is: the migration Job is
+applied with the Deployments, so a migration that fails there leaves the new configuration in place.
+The chart Secret is a single hook object, written before the Jobs, so a secret value a refused upgrade
+changed is in place for the next pod start.
+Read what the pods run with `kubectl get configmap <release fullname>-runtime`. A `helm rollback`
+to a revision that has a runtime copy puts it back; one to a revision from before the runtime copy
+existed removes it, and those pods read the hook copy.
+
+The change procedure is `POST /v1/admin/issuer/change` with `{"issuer": "<new URL>"}`, called while
+the Server still runs under the old value: it signs an `ISSUER_CHANGE_ANNOUNCED` entry on the
+platform-ops chain under the old issuer and records the new one as pending. Then set the new value
+(Compose: in `compose/.env`, then `docker compose up -d`, since a restart does not re-read `.env`;
+Helm: `--set config.externalUrl=<new> --set issuerChange.confirmedUrl=<new>`). The first boot
+configured with exactly that value completes the change, once the announcement verifies under a key
+this Server trusts and its signed payload names that successor, and signs an `ISSUER_CHANGED` entry
+under the new issuer naming the old one. `POST /v1/admin/issuer/change/withdraw` withdraws a pending
+change. A new change cannot be announced while the last one still owes its `ISSUER_CHANGED` entry;
+a process that can sign writes it at boot and on every signing-key watch pass. Entries signed before
+the change keep verifying: keys resolve by `kid`, and the vault key does not change. Ephemeral
+certificates minted before it stop authenticating, discovery links move, and a federation peer
+keeps delivering to the URL it stored at the handshake, so once the old URL stops answering each
+peering is revoked, deleted and handshaken again. What the database guard cannot stop: a party
+holding the runtime role's database credentials can move the stored issuer with two UPDATEs and no
+announcement; chain verification shows it, since no verifying entry announces the new issuer.
+
+While old and new pods overlap during the restart that completes the change, each signs under the
+issuer it booted with. The first pod under the new value completes the change and writes
+`ISSUER_CHANGED`; pods still running under the old value keep signing under it until they are
+replaced, so for the length of the rollout, entries carrying the old `iss` can follow the
+`ISSUER_CHANGED` entry, on record chains and on the platform-ops chain. A verifier sees them verify
+like every other entry; one tracking the issuer sees the old value after the hand-over, up to the
+moment the last old pod stopped. An old pod that restarts after the change is refused at boot, and
+the announce and withdraw calls refuse on it. Each process accepts only ephemeral certificates minted
+under its own issuer, so agents can meet 401s from old pods during the overlap. To have no overlap,
+scale the api and worker to zero and back (`docker compose up -d` recreates both on Compose).
 
 **The database is either the chart's bundled PostgreSQL or one of your own, and `database.externalUrl`
 decides which.** `postgres.bundled.enabled: true` runs the bundled container; `database.externalUrl`
@@ -123,11 +179,31 @@ and this can stay false.
 `memory` on a single replica. In-memory counters are per pod, so two replicas admit twice the
 advertised limit. Override with `config.rateLimitStore`.
 
+**A PodDisruptionBudget renders only when there is a pod to spare.** The API's budget (`pdb`) renders
+when `api.replicaCount` is above 1, or the HPA is on with `hpa.minReplicas` above 1; the worker's
+(`worker.pdb`, off by default) follows the same rule against `worker.replicaCount` or
+`worker.autoscaling.minReplicas`. On the single-replica default no budget renders, because
+`minAvailable: 1` over one pod refuses every voluntary eviction and `kubectl drain` would wait on it
+forever; the drain evicts the pod instead, and the API is down until it reschedules. For HA, run two
+or more replicas, which renders the budget. Keep an integer `minAvailable` below the replica floor:
+one at or above it renders as written, and the install notes warn that it permits no voluntary
+eviction while every pod is up, so a drain waits on it the same way.
+
 External IdP trust is a values-file concern on Kubernetes, not an admin-API one: `provisioning.trustedIssuers`
 renders `trusted-issuers.yaml`, and `provisioning.existingConfigMaps.trustedIssuers` mounts a ConfigMap you
 manage (its key has to be named `trusted-issuers.yaml`). Either way the chart projects it as a directory at
 `<configPath>/trusted-issuers/`, so `kubectl apply` on the ConfigMap followed by
 `POST /v1/admin/provisioning/reload` applies the change without restarting the pods.
+
+**Provisioning on a `helm upgrade`.** The reconcile runs in the API process: at boot, on SIGHUP, and
+on `POST /v1/admin/provisioning/reload`. Content the chart renders from values (`provisioning.orgs`,
+`agents`, `webhooks`, `schemas`, `trustedIssuers`) is hashed into the API pods' `checksum/provisioning`
+annotation, so an upgrade that changes it rolls them and the new pods reconcile it at boot. A
+ConfigMap named in `provisioning.existingConfigMaps` is yours, and the chart does not hash it: an
+edit rolls nothing. Its mounted files refresh on the kubelet's sync period (about a minute by
+default, plus the kubelet's ConfigMap cache), and the running pods apply it only when the reload
+call follows, so `kubectl apply` the ConfigMap, wait for the files to change in the pod, then call
+`POST /v1/admin/provisioning/reload`.
 
 **Monitoring.** With the Prometheus Operator installed, the chart ships its own alerts and dashboards
 rather than leaving you to copy YAML:
@@ -191,7 +267,7 @@ The bundled PostgreSQL container is the default. To point at Aurora, RDS, Cloud 
 
 Requirements:
 
-- A connection pooler in front of the database is supported, with one extra setting. Set `DATABASE_URL_DIRECT` to a connection string that reaches PostgreSQL without a pooler in transaction mode, and leave `DATABASE_URL` pointing at the pooler. The transactional pool keeps running through the pooler and gets its connection multiplexing; the direct string carries only the work that needs a session that stays its own: the `LISTEN` client that keeps caches coherent across replicas, the session-level advisory locks that serialize the provisioning reconcile and the federation zero-row and dispute recovery sweeps, migrations, and the session settings that cap statement and idle-in-transaction time. Leave it unset for a direct database or a pooler in session mode, where everything runs on `DATABASE_URL` as before.
+- A connection pooler in front of the database is supported, with one extra setting. Set `DATABASE_URL_DIRECT` to a connection string that reaches PostgreSQL without a pooler in transaction mode, and leave `DATABASE_URL` pointing at the pooler. The transactional pool keeps running through the pooler and gets its connection multiplexing; the direct string carries only the work that needs a session that stays its own: the `LISTEN` client that keeps caches coherent across replicas, the session-level advisory locks that serialize the provisioning reconcile and the federation zero-row and dispute recovery sweeps, migrations, the session settings that cap statement and idle-in-transaction time, and backups and restores: `backup.sh` and `restore.sh` hold one session for a whole `pg_dump` or `pg_restore`, so they connect through the first of `DATABASE_URL_MIGRATE`, `DATABASE_URL_DIRECT` and `DATABASE_URL` that is set, the order the migration takes. The chart's backup CronJob and its pre-upgrade backup Job dump through the same first of the three. Leave it unset for a direct database or a pooler in session mode, where everything runs on `DATABASE_URL` as before.
 - The API and Worker refuse to boot when `DATABASE_URL` is behind a transaction-mode pooler and `DATABASE_URL_DIRECT` is unset, and the refusal names the setting. What they detect is the topology itself, not the hostname: two connections that report one backend process, or one advisory lock granted to both of them. Neither is possible on a direct connection, so the check cannot refuse a topology that would have worked. A pooler in session mode passes, because it pins one backend per client for that client's whole life. `preflight` reports the same reading under its `topology` check, and the Compose installer and the chart's preflight Job both run it before anything starts.
 - What breaks without the direct string behind a transaction-mode pooler (PgBouncer with `pool_mode = transaction`, for example): a `NOTIFY` sent from one connection is never delivered to a `LISTEN` on another, so every replica falls back to cache TTL expiry; `pg_try_advisory_lock` on the same key returns true to two different clients at once, so nothing that relies on one holder is serialized; and a session `SET` lands on whichever backend served it and stays there, visible to unrelated clients afterwards, because PgBouncer runs no `server_reset_query` in transaction mode unless `server_reset_query_always` is on. None of the three raises an error, which is why the Server refuses to boot in that topology without `DATABASE_URL_DIRECT`.
 - **RDS Proxy** (AGLedger has not been tested behind it; this follows AWS's *Avoiding pinning an RDS Proxy* documentation): it multiplexes at transaction granularity, and where a session surface would break it pins the connection to that client for the rest of the session instead. The conditions it lists for PostgreSQL include `SET` commands, `PREPARE`/`DISCARD`/`DEALLOCATE`/`EXECUTE`, temporary sequences, tables and views, declaring cursors, listening on a notification channel, and `pg_advisory_lock` / `pg_try_advisory_lock`. It states that transaction-level advisory locks (`pg_advisory_xact_lock` and its siblings) do not pin. So the session surfaces are correct behind the proxy, and the price is that the connections carrying them stop being shared. Point `DATABASE_URL_DIRECT` at the instance or cluster endpoint and leave `DATABASE_URL` on the proxy endpoint.
@@ -230,9 +306,9 @@ The gate asks whether the role holds a superuser-equivalent role, which is not q
 
 `install.sh --image` lets you point at an internal registry. See [air-gap/README.md](air-gap/README.md) for the full flow.
 
-### FIPS 140 hosts (ES256 signing)
+### FIPS 140 hosts (ES384 signing)
 
-AGLedger signs its chain with Ed25519 by default. A host running OpenSSL in FIPS mode cannot compute Ed25519: the provider does not carry it, and signing fails with `error:0308010C:digital envelope routines::unsupported`. For those hosts AGLedger supports a **single-Server ES256 configuration**, where every signature (chain, receipts, webhooks) uses ECDSA P-256 with SHA-256 instead.
+AGLedger signs its chain with ML-DSA-87 (FIPS 204) by default. A host running OpenSSL in FIPS mode cannot compute ML-DSA or Ed25519: the provider does not carry them, and signing fails with `error:0308010C:digital envelope routines::unsupported`. For those hosts AGLedger supports an **ES384 configuration**, where every signature (chain, receipts, webhooks, federation) uses ECDSA P-384 with SHA-384 instead.
 
 Install with FIPS from the start:
 
@@ -240,33 +316,55 @@ Install with FIPS from the start:
 ./scripts/install.sh --fips
 ```
 
-`--fips` implies ES256: it generates a P-256 vault key and writes `AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true`, the explicit acknowledgment the Server requires before it will boot on a non-default algorithm. It also records `AGLEDGER_FIPS=true` in `compose/.env`, which adds the shipped `compose/docker-compose.fips.yml` overlay to every compose command the scripts run afterwards, `upgrade.sh` included.
+`--fips` implies ES384: it generates a P-384 vault key with the image's `generate-signing-key.js`, and an explicit `AGLEDGER_SIGNING_ALGORITHM` of anything else is refused. It also records `AGLEDGER_FIPS=true` in `compose/.env`, which adds the shipped `compose/docker-compose.fips.yml` overlay to every compose command the scripts run afterwards, `upgrade.sh` included.
 
 The overlay mounts `compose/openssl-fips.cnf` and points `OPENSSL_CONF` at it. The provider ships in the runtime image and activates from that config alone: no FIPS kernel, no `openssl fipsinstall` step.
 
-The flag is sticky on purpose. An upgrade that recreated the containers without the overlay would leave the host running non-FIPS with nothing to notice it, because an ES256 key signs perfectly well with or without the provider active.
+The flag is sticky on purpose. An upgrade that recreated the containers without the overlay would leave the host running non-FIPS with nothing to notice it, because an ES384 key signs perfectly well with or without the provider active. `GET /v1/conformance` answers it without a shell: `capabilities.fipsMode` is `true` when the process runs with the FIPS provider, and `signingAlgorithms: ["ES384"]` alone does not say.
 
-`--fips` against an install that already holds an Ed25519 key is refused, with the rotation steps below: the provider carries no EdDSA, so that Server would boot unable to sign at all.
+`--fips` against an install whose `VAULT_SIGNING_KEY` is not ES384 is refused, with the rotation steps below: the provider computes neither ML-DSA nor Ed25519, so that Server would boot unable to sign at all.
 
-On Kubernetes, install with `AGLEDGER_FIPS=true ./scripts/helm-install.sh`, which generates an ES256 key and sets the chart's `fips.enabled=true` and `config.allowNonDefaultSigningAlg=true`. `fips.enabled` mounts the same `openssl-fips.cnf` into every pod and sets `OPENSSL_CONF` and `AGLEDGER_FIPS=true`, so a pod whose provider did not load refuses to boot. The chart refuses to render `fips.enabled` without `config.allowNonDefaultSigningAlg`, and the script refuses a release whose existing key is Ed25519.
+On Kubernetes, install with `AGLEDGER_FIPS=true ./scripts/helm-install.sh`, which generates an ES384 key and sets the chart's `fips.enabled=true`. `fips.enabled` mounts the same `openssl-fips.cnf` into every pod and sets `OPENSSL_CONF` and `AGLEDGER_FIPS=true`, so a pod whose provider did not load refuses to boot. The chart refuses to render `fips.enabled` with a `secrets.vaultSigningKey` that is not ES384, and the script refuses a release whose existing key is not.
 
 **What you give up.** This is a deliberately narrow configuration, and the Server enforces its edges rather than degrading quietly:
 
-- **Federation is not available.** The federation transport signs with Ed25519 by design. A Server configured with both ES256 and federation keys refuses to boot, naming the conflict, rather than starting with a transport it cannot sign for.
-- **Agent ephemeral certificates and agent signatures are not available.** Both bind an Ed25519 agent key. `POST /v1/auth/oidc/cert` and any request carrying `X-Agent-Signature` return 400 naming FIPS mode, `GET /v1/conformance` reads `ephemeralCerts: false` and `agentSignatureCoSign: false`, and registering a trusted issuer with `appliesTo: agent` (through the admin API or the provisioning file) is refused. Agents authenticate with API keys; direct admin JWT on `/v1/admin/*` is unaffected.
-- **Ed25519-pinned surfaces refuse explicitly.** A webhook subscription requesting `signingAlg: "ed25519"` returns 422 naming the algorithms this Server can use (`ecdsa-p256-sha256`, `hmac`). Nothing silently downgrades.
-- **Consumers need a current verifier.** Anyone verifying your chain offline needs `@agledger/verify` 2.0.0 or later, the floor for every 2.x install whatever its algorithm; that release carries ES256. Your Server publishes the floor per key as `minVerifierVersion` at `GET /v1/verification-keys`.
+- **Federation is ES384 on both sides.** A FIPS Server signs federation messages with an ES384 key (`generate-federation-keys.sh` makes one on a FIPS host) and verifies ES384 only. Every Server it peers with needs an ES384 federation key as well (`--algorithm ES384` on a host that would otherwise generate ML-DSA-87). The handshake refuses an ML-DSA-87 peer key with a 422 that names the ES384 fix, and boot refuses an ML-DSA-87 or Ed25519 federation key, naming the algorithms it takes.
+- **Agent certificates bind P-384 keys.** An agent exchanging an IdP token at `POST /v1/auth/oidc/cert` sends a P-384 public key and signs its proof-of-possession and any `X-Agent-Signature` with ES384. An ML-DSA agent key is refused with a 400 that names the algorithm, and `GET /v1/conformance` lists `agentKeyAlgorithms: ["ES384"]`.
+- **Ed25519-pinned surfaces refuse explicitly.** A webhook subscription requesting `signingAlg: "ed25519"` returns 422 naming the algorithms this Server can use (`ecdsa-p384-sha384`, `hmac`). Nothing silently downgrades.
+- **Consumers need a current verifier.** Anyone verifying your chain offline needs `@agledger/verify` 3.0.0 or later, the first release that carries ES384 and ML-DSA. Your Server publishes the floor per key as `minVerifierVersion` at `GET /v1/verification-keys`.
 
-**Licensing note.** Ed25519 is itself FIPS-approved (FIPS 186-5), and validated modules that implement it exist. The exclusion here is the vintage of the FIPS provider shipped with the runtime base image, not a property of the algorithm.
+**Licensing note.** Ed25519 (FIPS 186-5) and ML-DSA (FIPS 204) are themselves FIPS-approved, and validated modules that implement them exist. The exclusion here is the vintage of the FIPS provider shipped with the runtime base image, not a property of the algorithms.
 
 **Switching an install that already has a chain.** Do not reinstall: entries already written must keep verifying. Rotate instead.
 
+This is also the path for a vault key from an earlier release. An Ed25519 or ES256 `VAULT_SIGNING_KEY` still verifies every entry it signed but no longer signs: the Server refuses to boot with one, and accepts it as `VAULT_SIGNING_KEY_PREVIOUS`. `install.sh` and `helm-install.sh` stop on such a key and print these steps and print these steps. On Helm, replace the key in `secrets.vaultSigningKey` or in the Secret `secrets.existingSecret` names before the upgrade from 3.x to 4.0. The chart refuses an Ed25519 or ES256 `secrets.vaultSigningKey` at render, and the same key in the existing Secret when Helm can read the cluster (`helm template` cannot). A release that still carries one anywhere is refused before the migration: the migration Job's `key-check` init container runs the Server's own boot check on `VAULT_SIGNING_KEY`, `VAULT_SIGNING_KEY_PREVIOUS` and the two federation keys and fails the release before `migrate.js` runs, so nothing is migrated and the previous release keeps serving on its own schema. It reads the Secret and `extraEnv`/`extraEnvFrom` the api pods read, and runs on bundled Postgres too.
+
+**A FIPS host with an Ed25519 or ES256 history moves in two stages.** The FIPS provider cannot load an Ed25519, ES256 or ML-DSA key, and the predecessor must sign the succession that admits the new key, so `fips.enabled` (or `AGLEDGER_FIPS=true`) cannot be set in the same step as the rotation above. Both pods refuse to boot with such a key as `VAULT_SIGNING_KEY_PREVIOUS` under FIPS, and the chart refuses to render it.
+
+1. On a host not in FIPS mode (`fips.enabled=false`), follow the rotation below with an ES384 key (`--algorithm es384`), the old key as `VAULT_SIGNING_KEY_PREVIOUS`, and retire the old key.
+2. Remove `VAULT_SIGNING_KEY_PREVIOUS` and roll every process.
+3. If the install has had more than one key before the ES384 key (the key was rotated before this move, whatever its algorithm: Ed25519, ES256 or ML-DSA), pin every one of them but the last in `VAULT_TRUST_ANCHORS` (Helm: `signing.trustAnchors`), in the same change as step 4. The last one, the ES384 key's direct predecessor, needs no pin, and a pin on it alone links nothing. A pin is the `sha256:<hex>` the installer printed for that key, and the value is a comma-separated list of them. To compute one again, take the key's `publicKey` from `GET /v1/verification-keys` while the host is still out of FIPS mode and run `node dist/scripts/signing-key-digest.js --public-key <publicKey>` in the api container; check it against the pin you recorded when that key signed.
+4. Turn FIPS mode on (`fips.enabled=true`, or `AGLEDGER_FIPS=true` for Compose).
+5. For each key pinned in step 3, call `POST /v1/admin/vault/signing-keys/{keyId}/retire` once more. It answers `alreadyRetired: true`, moves no window, and signs the key's retirement under the ES384 key, which is the signature the FIPS host can check.
+
+Step 3 exists because a FIPS host trusts an older key only through a signature it computed. The ES384 key's own signature names its direct predecessor, so one earlier key needs no pin. A key before that one is linked only by signatures the host cannot check, so without the pin the Server does not publish it, the key statements it does publish no longer verify as a set, and until the pin is added every audit export fails offline verification with `KEY_STATEMENT_INVALID`, every record reads `signing_key_material_invalid`, and a scan reads `healthy: false` with a `key_statement_invalid` finding that names the pin. `/health` stays `ok` through it. On Helm with an external database and a `VAULT_SIGNING_KEY` (not a KMS key) the pre-upgrade preflight Job runs under the release's FIPS setting, refuses the release that would start in that state (check `Vault key history`) and prints the pins to add. Helm reports only `pre-upgrade hooks failed`; the Job's log carries the check, read with the `kubectl logs` command under [External Database](#external-database) above. The previous release keeps serving. The pods read their settings from a ConfigMap Helm applies only after the hooks pass, so a pod restarted after the refusal still starts under the settings it was serving with. Run the upgrade again with the pins. With bundled Postgres, a KMS-held key, or on Compose nothing runs ahead of the restart, so step 3 is the only guard. An export taken while the pin was missing stays failed: export it again afterwards. A vault dump is not affected, because it carries every key row and statement and the offline verifier checks them itself.
+
+After that, the FIPS host cannot verify the Ed25519 or ES256 entries: a scan counts them as `unsupportedAlgorithm`, which is not a tamper signal, and `verified` does not include them. No history seal is written for that retirement, because the process that retires the key does not sign with ML-DSA. An offline verifier on a host that is not in FIPS mode is what checks that history.
+
+**A federation key from an earlier release.** A Server that federates holds a second key, `AGLEDGER_FEDERATION_SIGNING_KEY`, and the vault-key change above does not touch it. An Ed25519 federation key signed every message before 4.0.0 and signs none now: the Server refuses to boot with one as `AGLEDGER_FEDERATION_SIGNING_KEY`, on every pod, and accepts it as `AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS`, where it signs the key statement that links it to its successor in the key history. Change it in the same upgrade as the vault key:
+
+1. Generate a new key with the image you are upgrading to: `node dist/scripts/generate-federation-keys.js --stdout`, with `--algorithm ES384` on a FIPS host or to peer with a FIPS Server. It prints one key, `AGLEDGER_FEDERATION_SIGNING_KEY`, with its public half.
+2. Set the new key as `AGLEDGER_FEDERATION_SIGNING_KEY` and the old one as `AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS`. On Compose both go in `compose/.env`, and `upgrade.sh` refuses to start until they do. On Helm the chart-managed Secret carries neither (a `helm upgrade` re-renders it): keep both in a Secret you manage and reference each from `extraEnv` with a `secretKeyRef`, or add them to the Secret named by `secrets.existingSecret`. A value written inline in `extraEnv` is read at render, and an Ed25519 key there is refused.
+3. Run `helm upgrade`. The migration Job's `key-check` init container reads both variables as the pods will and fails the release before the migration runs, naming the refusal. It runs with the bundled database as well. The preflight Job (external database) repeats the check.
+4. Every peer runs the handshake again with the new public key, and upgrades too: a Server on an earlier release cannot verify the new key's signatures. Remove `AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS` once the peers have.
+
 ```bash
-# 1. generate a P-256 key
-docker run --rm agledger/agledger:<version> dist/scripts/generate-signing-key.js --algorithm es256
+# 1. generate the new key with the image (host OpenSSL below 3.5 has no ML-DSA).
+#    Add --algorithm es384 on a FIPS host; with no flag it makes ML-DSA-87.
+docker run --rm agledger/agledger:<version> dist/scripts/generate-signing-key.js
 
 # 2. in compose/.env, move the current VAULT_SIGNING_KEY to VAULT_SIGNING_KEY_PREVIOUS,
-#    then set the new VAULT_SIGNING_KEY and AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true
+#    then set the new VAULT_SIGNING_KEY
 
 # 3. restart every process. The first one up registers the new key and writes a
 #    succession statement signed by both keys; nothing is retired.
@@ -326,7 +424,7 @@ The closure a forced retirement writes is forced: it voids every edge out of the
 
 A key found leaked after it was retired on schedule is retired again with `{"force": true}`. Its `retiredAt` does not move; the call writes a forced closure, with the same effect, and revokes its certificates. On a key a forced closure already closes, it writes no second closure. `alreadyRetired` is `true` in the response.
 
-A leaked key can still sign closures of other keys, and they apply until you distrust it: a closure only takes trust away, so the worst it does is shorten a key's window or void what that key admits, and nothing it signs makes a key trusted that was not. But that worst is real, and nothing inside the database undoes it: a closure it signs after the forced retirement, dated before your current key was activated, ends that key's window at the date it names, so every entry the current key signed reads as `key_expired` and its certificates stop authenticating. The same holds for a key retired on schedule whose private half leaks later. Set `VAULT_DISTRUSTED_KEYS` to its pin on every process and restart (the retire response carries it as `retiredSpkiSha256`, and its `nextSteps` spell out the entry): what the key signs from its retirement on then counts for nothing, what it signed before keeps counting, so its honest closure of its own predecessor still holds, and the scan reports each statement it signed since as counting for nothing. Add `@<RFC 3339 instant>` to the entry when the key leaked before it was retired, so what it signed from the leak counts for nothing too; a key with no instant and no retirement is trusted for nothing. List every key that leaked: a closure the listed key signed from its instant no longer counts, honest ones included, so a key it retired after that instant is open again unless another key retired it, and the scan's finding for that closure names the key to add. A closure that counts though its signer stored it after its own retirement, or that dates a retirement before its subject's activation, is reported as `key_closure_invalid` with the entry in its detail. Give auditors the same entry and the instant with the pin: `@agledger/verify` 2.0.0 or later takes them as `--distrusted-key` and `--trust-anchor`, on an audit export and on a vault dump alike. A dump carries no distrust entry, so an auditor who leaves it out passes on a dump the entries the instant took away. A process refuses to boot when the list names its own key or its predecessor, or names a `VAULT_TRUST_ANCHORS` pin with no instant; a pin beside a dated entry vouches for what the key signed before the instant.
+A leaked key can still sign closures of other keys, and they apply until you distrust it: a closure only takes trust away, so the worst it does is shorten a key's window or void what that key admits, and nothing it signs makes a key trusted that was not. But that worst is real, and nothing inside the database undoes it: a closure it signs after the forced retirement, dated before your current key was activated, ends that key's window at the date it names, so every entry the current key signed reads as `key_expired` and its certificates stop authenticating. The same holds for a key retired on schedule whose private half leaks later. Set `VAULT_DISTRUSTED_KEYS` to its pin on every process and restart (the retire response carries it as `retiredSpkiSha256`, and its `nextSteps` spell out the entry): what the key signs from its retirement on then counts for nothing, what it signed before keeps counting, so its honest closure of its own predecessor still holds, and the scan reports each statement it signed since as counting for nothing. Add `@<RFC 3339 instant>` to the entry when the key leaked before it was retired, so what it signed from the leak counts for nothing too; a key with no instant and no retirement is trusted for nothing. List every key that leaked: a closure the listed key signed from its instant no longer counts, honest ones included, so a key it retired after that instant is open again unless another key retired it, and the scan's finding for that closure names the key to add. A closure that counts though its signer stored it after its own retirement, or that dates a retirement before its subject's activation, is reported as `key_closure_invalid` with the entry in its detail. Give auditors the same entry and the instant with the pin: `@agledger/verify` 3.0.0 or later takes them as `--distrusted-key` and `--trust-anchor`, on an audit export and on a vault dump alike. A dump carries no distrust entry, so an auditor who leaves it out passes on a dump the entries the instant took away. A process refuses to boot when the list names its own key or its predecessor, or names a `VAULT_TRUST_ANCHORS` pin with no instant; a pin beside a dated entry vouches for what the key signed before the instant.
 
 If there is no successor you trust, or `VAULT_SIGNING_KEY_PREVIOUS` is lost: set `VAULT_TRUST_ANCHORS` to the pins of the keys whose history you vouch for and restart. A process whose key nothing links to that history then registers under a fresh genesis, and you give auditors the new key's pin. Nothing inside the database can tell your successor from an attacker's; an authority held outside it, the pin, is the only thing that does.
 
@@ -342,15 +440,24 @@ Retirement closes a window; it does not delete a key. `GET /v1/verification-keys
 
 There is no `compromised` status and no revocation of what a key signed. A retired key keeps verifying the entries it signed inside its published window (a distrust instant ends that window early, and a forced retirement's `unanchoredKeyIds` stop verifying until pinned), which is correct for a routine rotation and means the Server will not flag records signed while a key was out. Rotation stops future signing with that key; it says nothing about what was signed before it. External anchors are what bound that span. [Signing-key compromise](https://agledger.ai/docs/operations/key-compromise) is the runbook.
 
+**Choosing the signing algorithm.** `AGLEDGER_SIGNING_ALGORITHM` takes `ml-dsa-87` (the default), `ml-dsa-65` or `es384`, on `install.sh` and on `helm-install.sh`, and `generate-signing-key.js --algorithm <name>` makes a key of any of them. ML-DSA-65 is the smaller parameter set (NIST security category 3, against category 5 for ML-DSA-87), for an install that wants shorter keys and signatures: `AGLEDGER_SIGNING_ALGORITHM=ml-dsa-65 ./scripts/install.sh`. ES384 is the FIPS-host choice, and `--fips` or `AGLEDGER_FIPS=true` selects it for you. Each algorithm has its own verifier floor, published per key as `minVerifierVersion` at `GET /v1/verification-keys`, and `GET /v1/conformance` lists the algorithms this host signs with under `signingAlgorithms`.
+
 Re-running `install.sh` with `AGLEDGER_SIGNING_ALGORITHM` set does **not** change the algorithm of an existing install. The signing key is generated only alongside the other secrets, so a run that finds an existing `.env` keeps the key it already has; the installer says so rather than reporting a success that did not happen.
 
 **Verifying FIPS is actually on.** Ask the running container:
 
 ```bash
+# Docker Compose
 docker compose exec -e NODE_OPTIONS= agledger-api /nodejs/bin/node -e "console.log(require('crypto').getFips())"   # 1 when active
+
+# Kubernetes
+kubectl exec -n <ns> "$(kubectl get deploy -n <ns> -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api -o name | head -1)" -- \
+  env NODE_OPTIONS= /nodejs/bin/node -e "console.log(require('crypto').getFips())"                                  # 1 when active
 ```
 
-With the provider active and an ES256 key, the install runs normally: records notarize, gates evaluate, and a chain scan (`POST /v1/admin/vault/scan`, then poll the returned job at `GET /v1/admin/vault/scan/{jobId}`) reports the chain healthy. Every release blocks on a boot gate that runs this exact configuration on linux/amd64, asserting both that the ES256 serve path works and that a federation-configured Server refuses to start under it; the arm64 image is built from the same sources and is not run under the provider by the gate.
+`helm-install.sh` prints the Kubernetes form, with your namespace and Deployment filled in, at the end of an `AGLEDGER_FIPS=true` run. Without a shell, `GET /v1/conformance` reports the same answer as `capabilities.fipsMode`.
+
+With the provider active and an ES384 key, the install runs normally: records notarize, gates evaluate, and a chain scan (`POST /v1/admin/vault/scan`, then poll the returned job at `GET /v1/admin/vault/scan/{jobId}`) reports the chain healthy. Every release blocks on a boot gate that runs this exact configuration on linux/amd64, asserting that the ES384 serve path works, that the Server boots with an ES384 federation key the image generated under the provider, and that it refuses to start with an Ed25519 one; the arm64 image is built from the same sources and is not run under the provider by the gate.
 
 ### Federation (link multiple Servers)
 
@@ -411,7 +518,7 @@ The chart ships `strategy.type: Recreate` for both the API and the worker, which
 
 **A migration can run out of lock budget under sustained writes.** A migration that cannot take a table's lock within `MIGRATION_LOCK_TIMEOUT` (default `30s`) rolls back whole with `lock_not_available`. On Compose the migrate CLI exits 75 for this failure alone and `upgrade.sh` retries it, three attempts in all, with the previous API serving throughout. On Kubernetes the migrate Job retries up to its `backoffLimit`; on an external database it is a pre-upgrade hook, so the previous release keeps serving, but on bundled PostgreSQL it is an ordinary resource and the new pods start without waiting for it, crashlooping until a migration lands. If it still fails, set `MIGRATION_LOCK_TIMEOUT=120s` (`compose/.env`, or `migrate.extraEnv` on the chart) and re-run, or upgrade in a low-traffic window. On the chart, size `helm upgrade --timeout` (default 5m) to cover every Job attempt: about four times the lock budget plus the migration's own run time, or Helm reports the hook failed while a later attempt is still running.
 
-**A migration holds the tables it changes until it commits.** Requests through the previous release's pods that touch those tables wait for it, and then complete. A migration therefore changes the schema and builds what it needs, and leaves a rewrite of existing rows to the worker of the new release, which does it afterwards in short batches that lock only the rows they write. On this release that is `records.trace_id`: `?traceId=` on `/v1/records/search` finds a record created before the upgrade once the worker's `trace-id-backfill` task has reached it, `agledger_maintenance_sweep_rows_total{task="trace-id-backfill"}` counts the records it fills, and the worker logs `records.trace_id backfill finished` once it has walked them all.
+**A migration holds the tables it changes until it commits.** Requests through the previous release's pods that touch those tables wait for it, and then complete. A migration therefore changes the schema and builds what it needs, and leaves a rewrite of existing rows to the worker of the new release, which does it afterwards in short batches that lock only the rows they write. The migration of this release holds `records` and `audit_vault` (ACCESS EXCLUSIVE) for its whole run, so record reads and writes and every chain append wait until it commits; the run is short except for one rewrite of `record_federation_state`, which takes a few seconds per million federation legs. The backfill on this release is `records.trace_id`: `?traceId=` on `/v1/records/search` finds a record created before the upgrade once the worker's `trace-id-backfill` task has reached it, `agledger_maintenance_sweep_rows_total{task="trace-id-backfill"}` counts the records it fills, and the worker logs `records.trace_id backfill finished` once it has walked them all.
 
 **Rolling back within a major takes the processes back, not the schema.** `helm rollback` runs no migrate Job, because the migration is a `pre-install,pre-upgrade` hook and rollback triggers neither; the older image comes up against the newer schema, which is the same mixed case as the upgrade and is safe for the same reason. On Compose, `restore.sh` does move the schema, because a dump and the schema it came from have to agree. What does not resolve itself either way is work the newer release scheduled: a worker on the older release carries no handler for a sweep the newer one added, so it fails those jobs rather than completing them, counts them on `agledger_maintenance_unknown_task_total`, and the pg-boss cron keeps minting them from the schedule the newer release wrote. Going forward again clears it.
 
@@ -449,7 +556,12 @@ names the release with `--version` (or `AGLEDGER_VERSION` in the environment); w
 published last. On an external database with a separate runtime role, pass `DATABASE_URL` as that
 role and `DATABASE_URL_MIGRATE` as the owner: given one URL, the restore hands the `pgboss` schema to
 that URL's role, so it refuses one URL when the database it replaces keeps `pgboss` under another.
-A migration that fails ends the run with exit 1 and nothing started. The recovery runbook carries
+Before it stops anything, it reads the database's identity (the cluster's system identifier and the
+database's OID) through each of `DATABASE_URL`, `DATABASE_URL_DIRECT` and `DATABASE_URL_MIGRATE` that
+is set, and refuses when two of them reach different databases or one cannot be read, so a URL left on
+the server the database moved off cannot send the drop there. A database that none of them reaches
+and that the restore connection's server reports absent is a restore onto a fresh server, and goes
+ahead. A migration that fails ends the run with exit 1 and nothing started. The recovery runbook carries
 the Kubernetes recipe.
 
 `--keep` is a count of archives to retain and has a floor of 1: the run keeps the backup it just
@@ -478,11 +590,57 @@ every upgrade reads it back, and a release whose ConfigMap carries no id keeps `
 it has anchored under. The `instanceId` value pins it where the chart cannot read it back: a renderer
 (`secrets.gitops`), `secrets.existingSecret` with no ConfigMap to read (both refuse the render until
 it is set), or a release restored from another release's backup, whose post-restore Job prints the
-database's id. A Server reads only its own prefix; `vault-anchors/default/` is where an install that
-sets no id at all anchors. Before the script reports success it checks that
+database's id.
+
+The issuer is restored the same way. The database records the `AGLEDGER_EXTERNAL_URL` it signs
+under, and the Server refuses to boot under any other value, so `restore.sh` sets
+`AGLEDGER_EXTERNAL_URL` in `compose/.env` to the restored database's issuer when `.env` names
+another, and prints a notice with both values and the change procedure for moving to the one `.env`
+held (`POST /v1/admin/issuer/change` once the Server is up under the restored issuer, then set the new
+value and run `docker compose up -d`, since a restart does not re-read `.env`). A `.env` naming a
+change the database records as pending is left as it is: the notice says the first boot completes
+that change, which is the restore's own start unless `--no-start` was given, and how to stay on the
+restored issuer in that case. A database from a backup that records no
+issuer leaves `.env` alone. On Kubernetes the post-restore Job prints the same comparison against the
+release's `config.externalUrl` and the `helm upgrade --set config.externalUrl=` that matches it.
+
+A Server reads and writes only its own two prefixes, `vault-anchors/<instance id>/` for vault
+checkpoints and `scitt-anchors/<instance id>/` for SCITT tree heads; `default` is the id an install
+that sets none anchors under. An IAM policy scoped by prefix grants the same S3 actions on both: with
+`scitt-anchors/` left out, tree head anchor writes fail and the reconciliation reports its SCITT half
+incomplete. Before the script reports success it checks that
 `db.dump` starts with the archive header `pg_restore` expects, so a dump that something else wrote
 to is deleted and reported now rather than discovered during a restore, after `restore.sh` has
 already dropped the database.
+
+### What the Server knows about your backups
+
+Nothing schedules a backup by default: `backup.sh` runs when you run it (put it in cron or a systemd
+timer), and the chart's `backup.cronJob.enabled` is false. So the Server tracks the last one. Each
+backup `backup.sh`, the chart's backup CronJob or its pre-upgrade backup Job completes is recorded in
+the database once its archive is written (and, with `backup.s3`, uploaded), and never before. A
+record write that fails leaves the backup successful and says so in its output. Backups taken any
+other way (volume snapshots, a hand-run `pg_dump`, a provider's backups) are not recorded.
+
+`GET /v1/admin/system-health` and `GET /v1/admin/ops-summary` report the record as `backup`
+(`lastCompletedAt`, `ageSeconds`, `sizeBytes`, `source`, `status`), and `/metrics` publishes
+`agledger_backup_last_completed_timestamp_seconds`. On the bundled PostgreSQL, which keeps no
+point-in-time recovery, the Server WARNs in its log at boot and every few hours, reads `degraded`
+with a reason naming what takes a backup, and sets `agledger_backup_overdue` (alerts
+`AGLedgerBackupStale` and `AGLedgerBackupNeverTaken`) while the last recorded backup is older than
+`BACKUP_MAX_AGE_HOURS` (default 36), or none is recorded that long after the database could first
+take one. That instant is the install, or on an install upgraded onto the release that records
+backups, the upgrade: the pre-upgrade backup runs before the migration that adds the record, so it
+is not recorded, and the upgraded install has the threshold as grace after the upgrade. Set
+`BACKUP_MAX_AGE_HOURS` in `compose/.env`, or `backup.maxAgeHours` on the chart; 0 turns the warning
+off. On an external database the record is reported and nothing WARNs: the provider's snapshots and
+point-in-time recovery are invisible to the Server. Nothing is ever blocked.
+
+A restore puts back the record the dump carried, which is the backup completed before the restored
+archive was taken (an archive is recorded only after its own dump), or none. `restore.sh` leaves it
+so. After a restore the Server therefore reports an older backup than the archive it restored from,
+and can read `stale` at once; the warning names a restore as one of its causes. The next backup
+clears it.
 
 **What ships is snapshot backup, not continuous archiving.** Nothing in the Compose files, the chart
 or the scripts sets `archive_mode` or an `archive_command`, and the bundled `postgres:18-alpine`
@@ -537,7 +695,12 @@ looks like.
 **A bucket-to-database comparison is its own call.** `POST /v1/admin/vault/anchors/reconcile` walks
 this Server's anchor prefix (`vault-anchors/<instance id>/<record id>/<chain position>.json`) and
 compares the highest anchored position per record against the database's chain head. `rewound` means the bucket holds a position past the database; `missing_locally`
-means the bucket holds anchors for a record the database has nothing for. This is the check the verify
+means the bucket holds anchors for a record the database has nothing for. The same call walks the
+SCITT tree head anchors (`scitt-anchors/<instance id>/<org id>/<tree size, ten digits>.json`, one
+per org per sweep, written by the same worker to the same bucket, each only after the log's root at
+the size anchored before it matched that anchor) and reports them under `scitt` and in
+`findings` with `scittOrgId`: a head anchored past the log's size, or a different root at an anchored
+size. This is the check the verify
 endpoint structurally cannot do: verify starts from the checkpoint rows the database still holds, and
 a restore rolls those back, so a position the restore removed has no row to look its anchor up from.
 The walk is bounded by a key cap and a time budget, whichever comes first, and a walk that stops on
@@ -548,8 +711,10 @@ with the key it was found at counts, whatever issuer its checkpoint names and wh
 it. One that names an issuer other than this Server's current `AGLEDGER_EXTERNAL_URL` (compared as
 URLs, so a trailing slash is not a difference) still refuses writes as a `rewound`,
 `missing_locally` or `fork` finding, and the finding carries `signedForIssuer` with a message
-naming both issuers: another Server may share `AGLEDGER_INSTANCE_ID`, or the external URL changed.
-Both are worth stopping for. The way out is the acknowledgement below, or fixing the configuration.
+naming both issuers: another Server may share `AGLEDGER_INSTANCE_ID`, or this Server's issuer changed
+(`GET /v1/admin/issuer` names the previous issuer of a change made through the procedure above).
+Both are worth stopping for. The way out is the acknowledgement below, or, for a shared instance id,
+fixing that configuration.
 The per-install instance id is what keeps two Servers sharing a bucket apart.
 
 **A detected rewind stops chain writes.** Records, completions, verdicts, schema registrations and
@@ -611,7 +776,10 @@ entry. A credential created after the backup is not in the restored database, so
 to revoke and the run says how many it skipped. What this cannot cover is a restore onto a host
 whose previous database is gone, since there is no record left to read. A database that holds
 AGLedger data and cannot be read stops the run before the drop, with the read's error and its
-cause; `--skip-revocations` goes on without them. Either way the closing notes then
+cause; `--skip-revocations` goes on without them. A read that cannot show the database carried on
+from the backup takes nothing across and the restore goes on, saying so: the database is another
+one, the archive records no position to compare, or the installed image is 2.0.0 or 2.1.0, which
+cannot compare the position this archive records. In each case the closing notes then
 name the one-off command that lists what can authenticate against the restored database
 (`dist/scripts/post-restore.js --list-active-credentials`), to compare against your own record of
 revocations, which the SIEM stream carries as `ADMIN_KEY_REVOKED`, `ACCOUNT_DEACTIVATED` and

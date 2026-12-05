@@ -20,12 +20,12 @@ subscriptions:
   # through CI, authorization, and the outcome that landed.
   # delivery-ops
   - url: https://delivery-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created               # a change authored, a CI conclusion relayed, or a gate opened
       - record.completion_submitted  # the release agent submitted a merge/release proposal
       - record.gate_complete         # the release manager rendered accept/reject
-      - record.fulfilled             # a merge or deploy authorized, or an outcome notarized
+      - record.fulfilled             # a merge or deploy authorized (the notarize-only delivery-outcome arrives as record.created)
       - record.failed                # a rejected proposal or failed echo under auto mode
       - signal.emitted               # terminal settlement signal fired
   # Release-authorization channel: the queue the release manager works. Scoped
@@ -34,7 +34,7 @@ subscriptions:
   # never reach it.
   # release-authorization
   - url: https://release-queue.example.com/agledger
-    signingAlg: ed25519       # vault-signed, offline-verifiable: the authorization trail
+    signingAlg: ml-dsa-87     # vault-signed, offline-verifiable: the authorization trail
     eventTypes:
       - record.created               # a gate opened; the principal's queue entry
       - record.completion_submitted  # a proposal awaiting the verdict

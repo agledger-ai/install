@@ -71,7 +71,7 @@ cert keys to `exports/`. Check them with the published verifier as an auditor wo
 the vault key `./scripts/install.sh` printed at install (`Vault signing key pin: sha256:<hex>`):
 
 ```bash
-npx @agledger/verify@2 exports/<recordId>.audit-export.json \
+npx @agledger/verify@3 exports/<recordId>.audit-export.json \
   --trust-anchor sha256:<hex> \
   --keys exports/verification-keys.json --require-supplied-keys \
   --agent-keys exports/agent-keys.json

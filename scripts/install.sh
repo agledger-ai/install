@@ -145,7 +145,7 @@ while [[ $# -gt 0 ]]; do
       echo "  --with-monitoring    Enable monitoring stack (Jaeger, Prometheus, Grafana)"
       echo "  --external-db        Skip bundled PostgreSQL (DATABASE_URL must be set in .env)"
       echo "  --fips               Run containers with the OpenSSL FIPS provider active."
-      echo "                       Implies ES256 signing: the provider cannot compute Ed25519."
+      echo "                       Implies ES384 signing: the provider computes neither ML-DSA nor Ed25519."
       echo "  --skip-verify        Skip image signature verification (dev/local ONLY, never production)"
       echo "  -h, --help           Show this help message"
       echo ""
@@ -169,24 +169,26 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --- Signing Algorithm ---
-# AGLEDGER_SIGNING_ALGORITHM: ed25519 (default) or es256. es256 is for FIPS-mode
-# hosts, whose providers cannot compute Ed25519.
+# AGLEDGER_SIGNING_ALGORITHM: ml-dsa-87 (default), ml-dsa-65 or es384. es384 is
+# for FIPS-mode hosts, whose providers compute neither ML-DSA nor Ed25519. The
+# key is made by the image (generate-signing-key.js), never by host OpenSSL,
+# which has no ML-DSA below 3.5.
 #
 # Resolved here, with the rest of the argument handling, so a contradictory or
 # misspelled request is rejected before the script probes ports, contacts a
-# registry, or writes anything. --fips implies es256 rather than silently
+# registry, or writes anything. --fips implies es384 rather than silently
 # pairing the FIPS provider with a key it cannot sign with; an explicit
 # contradiction is refused, not quietly overridden.
 if [[ "$FIPS_FLAG" == true ]]; then
-  if [[ -n "${AGLEDGER_SIGNING_ALGORITHM:-}" && "${AGLEDGER_SIGNING_ALGORITHM}" != "es256" ]]; then
-    fatal "--fips requires ES256 signing, but AGLEDGER_SIGNING_ALGORITHM=${AGLEDGER_SIGNING_ALGORITHM} was requested. The FIPS provider carries no EdDSA, so an Ed25519 key cannot sign under it. Drop one of the two."
+  if [[ -n "${AGLEDGER_SIGNING_ALGORITHM:-}" && "${AGLEDGER_SIGNING_ALGORITHM}" != "es384" ]]; then
+    fatal "--fips requires ES384 signing, but AGLEDGER_SIGNING_ALGORITHM=${AGLEDGER_SIGNING_ALGORITHM} was requested. The FIPS provider computes neither ML-DSA nor Ed25519, so only an ES384 key can sign under it. Drop one of the two."
   fi
-  AGLEDGER_SIGNING_ALGORITHM=es256
+  AGLEDGER_SIGNING_ALGORITHM=es384
 fi
-SIGNING_ALGORITHM="${AGLEDGER_SIGNING_ALGORITHM:-ed25519}"
+SIGNING_ALGORITHM="${AGLEDGER_SIGNING_ALGORITHM:-ml-dsa-87}"
 case "$SIGNING_ALGORITHM" in
-  ed25519|es256) ;;
-  *) fatal "AGLEDGER_SIGNING_ALGORITHM must be ed25519 or es256, got: ${SIGNING_ALGORITHM}" ;;
+  ml-dsa-87|ml-dsa-65|es384) ;;
+  *) fatal "AGLEDGER_SIGNING_ALGORITHM must be ml-dsa-87, ml-dsa-65 or es384, got: ${SIGNING_ALGORITHM}" ;;
 esac
 
 # Override image if --image was provided. A tag in --image (repo:tag) is split
@@ -852,32 +854,46 @@ if [[ -f "$ENV_FILE" ]]; then
   # these, then saw "Installation Complete", would otherwise have no signal
   # that the request did not land. The first failed run of an install writes
   # .env, so this is reachable on the very next attempt.
-  # The existing key is non-default exactly when the opt-in is recorded next to
-  # it, so a request that already matches what is installed stays silent.
+  # The installed key's algorithm is read from the key itself: the OID in the
+  # AlgorithmIdentifier of its PKCS#8 DER. Ed25519 and ES256 keys no longer
+  # sign entries, so a .env that holds one as VAULT_SIGNING_KEY cannot boot;
+  # it moves to VAULT_SIGNING_KEY_PREVIOUS and a new key takes its place.
   #
   # All of it is scoped to a file that HAS a key: these compare the requested
   # algorithm against the installed one, and with no key installed there is
-  # nothing to compare. Unscoped, a hand-written .env reads as "holds an
-  # Ed25519 key" and --fips refuses an install that has nothing to refuse.
+  # nothing to compare.
   if [[ "$HAS_SIGNING_KEY" == true ]]; then
-    EXISTING_ALG_OPT_IN=$(get_env_value AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG "$ENV_FILE")
-    EXISTING_IS_DEFAULT_ALG=true
-    [[ "$EXISTING_ALG_OPT_IN" == "true" ]] && EXISTING_IS_DEFAULT_ALG=false
-    REQUESTED_IS_DEFAULT_ALG=true
-    [[ "$SIGNING_ALGORITHM" != "ed25519" ]] && REQUESTED_IS_DEFAULT_ALG=false
+    EXISTING_ALG="$(vault_key_algorithm_of "$(get_env_value VAULT_SIGNING_KEY "$ENV_FILE")")"
+    if [[ "$FIPS_FLAG" == true ]] || fips_overlay_enabled; then
+      NEW_KEY_ALG=es384
+    else
+      NEW_KEY_ALG="${AGLEDGER_SIGNING_ALGORITHM:-ml-dsa-87}"
+    fi
 
-    # --fips over an existing Ed25519 key is not a warning: the FIPS provider
-    # carries no EdDSA, so the Server would come up unable to sign anything. The
-    # only correct path is to rotate to an ES256 key first, which preserves the
-    # history the existing key signed.
-    if [[ "$FIPS_FLAG" == true && "$EXISTING_IS_DEFAULT_ALG" == "true" ]]; then
-      error "--fips was requested, but ${ENV_FILE} holds an Ed25519 signing key."
-      error "The FIPS provider carries no EdDSA, so this Server would boot unable to sign."
-      error "Rotate to ES256 first; entries already written keep verifying under the old key:"
-      error "  1. docker run --rm ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} dist/scripts/generate-signing-key.js --algorithm es256"
+    if [[ "$EXISTING_ALG" == ed25519 || "$EXISTING_ALG" == es256 ]]; then
+      error "${ENV_FILE} holds an $([[ "$EXISTING_ALG" == ed25519 ]] && echo Ed25519 || echo ES256) VAULT_SIGNING_KEY. This release verifies such a key but no longer signs with it,"
+      error "so the Server would stop at boot. Rotate; entries already written keep verifying under the old key:"
+      error "  1. docker run --rm ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} dist/scripts/generate-signing-key.js --algorithm ${NEW_KEY_ALG}"
       error "  2. in ${ENV_FILE}, move the current VAULT_SIGNING_KEY to VAULT_SIGNING_KEY_PREVIOUS, then set the new"
-      error "     VAULT_SIGNING_KEY and AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true (without the previous key the new"
-      error "     one is unanchored and the Server signs nothing)"
+      error "     VAULT_SIGNING_KEY (without the previous key the new one is unanchored and the Server signs nothing)"
+      error "  3. cd ${COMPOSE_DIR} && docker compose up -d --force-recreate   (stages the new key; nothing is retired)"
+      error "  4. retire the old key and remove VAULT_SIGNING_KEY_PREVIOUS, as README.md \"Switching an install that"
+      error "     already has a chain\" describes"
+      error "Then re-run this installer."
+      fatal "Refusing to install against a vault signing key the Server cannot sign with."
+    fi
+
+    # --fips over an existing key the provider cannot compute is not a warning:
+    # the Server would come up unable to sign anything. The only correct path
+    # is to rotate to an ES384 key first, which preserves the history the
+    # existing key signed.
+    if [[ "$FIPS_FLAG" == true && -n "$EXISTING_ALG" && "$EXISTING_ALG" != es384 ]]; then
+      error "--fips was requested, but ${ENV_FILE} holds a VAULT_SIGNING_KEY that is not ES384 (P-384)."
+      error "The FIPS provider computes neither ML-DSA nor Ed25519, so this Server would boot unable to sign."
+      error "Rotate to ES384 first; entries already written keep verifying under the old key:"
+      error "  1. docker run --rm ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} dist/scripts/generate-signing-key.js --algorithm es384"
+      error "  2. in ${ENV_FILE}, move the current VAULT_SIGNING_KEY to VAULT_SIGNING_KEY_PREVIOUS, then set the new"
+      error "     VAULT_SIGNING_KEY (without the previous key the new one is unanchored and the Server signs nothing)"
       error "  3. cd ${COMPOSE_DIR} && docker compose up -d --force-recreate   (stages the new key; nothing is retired)"
       error "  4. retire the old key and remove VAULT_SIGNING_KEY_PREVIOUS, as README.md \"Switching an install that"
       error "     already has a chain\" describes"
@@ -885,17 +901,14 @@ if [[ -f "$ENV_FILE" ]]; then
       fatal "Refusing to activate FIPS against a key the provider cannot use."
     fi
 
-    if [[ -n "${AGLEDGER_SIGNING_ALGORITHM:-}" && "$REQUESTED_IS_DEFAULT_ALG" != "$EXISTING_IS_DEFAULT_ALG" ]]; then
+    if [[ -n "${AGLEDGER_SIGNING_ALGORITHM:-}" && -n "$EXISTING_ALG" && "$EXISTING_ALG" != "$SIGNING_ALGORITHM" ]]; then
       warn "AGLEDGER_SIGNING_ALGORITHM=${AGLEDGER_SIGNING_ALGORITHM} was requested, but the signing key is"
       warn "generated only when one is missing, so this run does NOT change it. The key already in .env stays."
-      if [[ "$EXISTING_IS_DEFAULT_ALG" == "true" ]]; then
-        warn "That existing key is Ed25519 (no AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG in .env)."
-      fi
+      warn "That existing key is ${EXISTING_ALG}."
       warn "To change the algorithm on an install that already has a chain, rotate rather than reinstall:"
       warn "  1. docker run --rm ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} dist/scripts/generate-signing-key.js --algorithm ${AGLEDGER_SIGNING_ALGORITHM}"
       warn "  2. in ${ENV_FILE}, move the current VAULT_SIGNING_KEY to VAULT_SIGNING_KEY_PREVIOUS, then set the new"
-      warn "     VAULT_SIGNING_KEY and AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true (without the previous key the new"
-      warn "     one is unanchored and the Server signs nothing)"
+      warn "     VAULT_SIGNING_KEY (without the previous key the new one is unanchored and the Server signs nothing)"
       warn "  3. cd ${COMPOSE_DIR} && docker compose up -d --force-recreate   (stages the new key; nothing is retired)"
       warn "  4. retire the old key and remove VAULT_SIGNING_KEY_PREVIOUS, as README.md \"Switching an install that"
       warn "     already has a chain\" describes"
@@ -1105,8 +1118,6 @@ if [[ "$ENV_RECONCILED" == true ]]; then
 fi
 
 if [[ "$HAS_SIGNING_KEY" != true ]]; then
-  # A non-default algorithm also writes the AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG
-  # acknowledgment below (chain consumers need a verifier release that supports it).
   info "Generating VAULT_SIGNING_KEY (${SIGNING_ALGORITHM})..."
   # Run the digest-pinned ref (falls back to tag only when no digest resolved).
   # These are the bytes that mint the install's root signing key, so whether
@@ -1127,11 +1138,6 @@ if [[ "$HAS_SIGNING_KEY" != true ]]; then
   if [[ -n "$VAULT_SIGNING_KEY_PIN" ]]; then
     info "Vault signing key pin: ${VAULT_SIGNING_KEY_PIN}"
     info "  Give it to anyone who verifies this install offline; it is not secret. dist/scripts/signing-key-digest.js derives it again from VAULT_SIGNING_KEY."
-  fi
-  if [[ "$SIGNING_ALGORITHM" == "es256" ]]; then
-    upsert_env_var AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG true "$ENV_FILE"
-    RECONCILE_CHANGES+=("set AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true (non-default algorithm opt-in)")
-    info "Wrote AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG=true (non-default algorithm opt-in)"
   fi
   info "Generated VAULT_SIGNING_KEY"
 fi
@@ -1205,7 +1211,7 @@ fi
 # --fips is sticky: recorded in .env so build_compose_cmd adds the overlay on
 # every later run, including upgrade.sh. Without the record, an upgrade would
 # recreate the containers without OPENSSL_CONF and the host would quietly stop
-# being FIPS, with nothing to notice it (an ES256 key signs either way).
+# being FIPS, with nothing to notice it (an ES384 key signs either way).
 # An install that already carries the flag keeps it; --fips is how it goes on,
 # and editing .env is how it comes off.
 if [[ "$FIPS_FLAG" == true ]]; then
@@ -1354,7 +1360,9 @@ case "$CURRENT_EXTERNAL_URL" in
     if [[ "$FRESH_ENV" != true ]]; then
       info "${ENV_FILE} set no AGLEDGER_EXTERNAL_URL. Production requires one, because it is the"
       info "issuer (\`iss\`) signed into every record, so this run set it to the port this stack"
-      info "serves. Change it to your real https:// domain BEFORE notarizing anything you keep."
+      info "serves. The first boot records it as this database's issuer, and a later start under another"
+      info "value is refused. To move to your real https:// domain, call POST /v1/admin/issuer/change"
+      info "once the stack is up, then set it in .env and run docker compose up -d."
     fi
     ;;
   http://localhost:*|https://localhost:*|http://127.0.0.1:*|https://127.0.0.1:*)
@@ -1368,8 +1376,9 @@ case "$CURRENT_EXTERNAL_URL" in
         fi
       else
         warn "AGLEDGER_EXTERNAL_URL is ${CURRENT_EXTERNAL_URL} but this install serves port ${API_HOST_PORT}."
-        warn "That URL is the issuer signed into every record. Leaving it alone: changing it retroactively"
-        warn "would not match records already written. Update it in ${ENV_FILE} if the mismatch is unintended."
+        warn "That URL is the issuer signed into every record, and the database records it: a start under"
+        warn "another value is refused. Leaving it alone. If the mismatch is unintended, move it with the"
+        warn "change procedure: POST /v1/admin/issuer/change, then set it in ${ENV_FILE} and docker compose up -d."
       fi
     fi
     ;;
@@ -1846,7 +1855,9 @@ info "Migrations complete"
 # exactly this. Preflight has to run BEFORE the health gate the condition it
 # reports prevents from opening, not after it.
 #
-# Only the two checks that decide whether the API can boot: the full run is
+# Only the checks that decide whether the API can boot (issuer among them: a
+# re-run whose AGLEDGER_EXTERNAL_URL is not the one the database recorded is
+# refused at boot): the full run is
 # still at the end of the install, against a started stack, where the rest of
 # the checks have something to look at.
 step "Checking runtime role privileges and connection topology"
@@ -1857,7 +1868,7 @@ step "Checking runtime role privileges and connection topology"
 # than running the ones it does. `preflight_unknown_only_ids` reads them back
 # out of that refusal so the gate can ask again for what that image can
 # actually check, and say which conditions went unchecked.
-PREFLIGHT_GATE_CHECKS="boot-config,runtime-role,role-passwords,topology,pgboss"
+PREFLIGHT_GATE_CHECKS="boot-config,runtime-role,role-passwords,topology,issuer,pgboss"
 
 # The runner preflight_gate_run drives, so the retry re-runs the same call with
 # a reduced list. Its output is captured rather than streamed, because the
@@ -1920,6 +1931,13 @@ if [[ $PREFLIGHT_RC -ne 0 ]]; then
     error "The Server would refuse to boot on this configuration. Each failed Boot configuration line"
     error "above names the setting and what it accepts. Correct it in ${ENV_FILE}, or in the"
     error "environment you ran this installer with if you set it there."
+  fi
+  if [[ "$PREFLIGHT_FAILURE_KINDS" == *issuer* ]]; then
+    error "AGLEDGER_EXTERNAL_URL in ${ENV_FILE} is not the issuer this database records, and the Server"
+    error "refuses to boot under it; no grant or connection setting changes that. The Issuer line above"
+    error "names both values. Set it back to the recorded value, or move to the new one deliberately:"
+    error "start the stack under the recorded value, call POST /v1/admin/issuer/change with"
+    error "{\"issuer\": \"<new URL>\"} on a platform key, then set the new value and re-run."
   fi
   if [[ "$PREFLIGHT_FAILURE_KINDS" == *role* ]]; then
     error "The role in DATABASE_URL is not ready to serve. The report above is the diagnosis: a"
@@ -2120,7 +2138,7 @@ step "Starting all services"
 #     COMPOSE_FILE is itself an .env edit while editing it is not.
 #   - `install.sh --fips` against a live stack records AGLEDGER_FIPS=true, adds
 #     the overlay, and leaves the containers with no OPENSSL_CONF: not FIPS,
-#     and nothing reports it, because an ES256 key signs either way.
+#     and nothing reports it, because an ES384 key signs either way.
 #   - Same shape for a moved host port, a new image pin, or a version bump.
 #
 # The flag is not what keeps an idempotent re-run quiet, so dropping it costs
@@ -2353,16 +2371,15 @@ if [[ -n "$VAULT_KEY_DOC" ]]; then
   MIN_VERIFIER_VERSION="$(echo "$VAULT_KEY_DOC" | jq -r '[.data[] | select(.status == "active") | .minVerifierVersion] | first // empty' 2>/dev/null || true)"
 fi
 
-# The non-default-algorithm banner below is the one place the verifier floor
-# reaches the operator, so it must not depend on a network read succeeding. If
-# the key document could not be fetched, fall back to what this run configured:
-# on a fresh install that is authoritative, and on a re-run the recorded opt-in
-# says whether the key is non-default even when we cannot name the algorithm.
+# The FIPS banner below must not depend on a network read succeeding. If the
+# key document could not be fetched, fall back to what this run configured: on
+# a fresh install that is authoritative, and on a re-run the key in .env names
+# its own algorithm.
 if [[ -z "$ACTIVE_SIGNING_ALG" ]]; then
-  if [[ "$FRESH_ENV" == true && "$SIGNING_ALGORITHM" != "ed25519" ]]; then
+  if [[ "$FRESH_ENV" == true ]]; then
     ACTIVE_SIGNING_ALG="$(echo "$SIGNING_ALGORITHM" | tr '[:lower:]' '[:upper:]')"
-  elif [[ "$(get_env_value AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG "$ENV_FILE")" == "true" ]]; then
-    ACTIVE_SIGNING_ALG="a non-default algorithm"
+  else
+    ACTIVE_SIGNING_ALG="$(vault_key_algorithm_of "$(get_env_value VAULT_SIGNING_KEY "$ENV_FILE")" | tr '[:lower:]' '[:upper:]')"
   fi
 fi
 
@@ -2447,7 +2464,7 @@ else
   echo -e "  ${BOLD}Vault signing key pin:${NC} cd ${COMPOSE_DIR} && docker compose exec -e NODE_OPTIONS= agledger-api \\"
   echo -e "    /nodejs/bin/node dist/scripts/signing-key-digest.js"
 fi
-echo -e "    Verify an export offline: npx @agledger/verify@2 <export>.json --trust-anchor <pin>"
+echo -e "    Verify an export offline: npx @agledger/verify@3 <export>.json --trust-anchor <pin>"
 
 if [[ "$WITH_MONITORING" == true ]]; then
   echo ""
@@ -2478,24 +2495,26 @@ echo -e "    Container status:           cd ${COMPOSE_DIR} && docker compose ps"
 # The people who have to upgrade their verifier are usually not the operator
 # running this script, so the floor has to be stated here, at the moment the
 # operator decides they are done. It applies to every install, whatever the
-# algorithm: an older verifier fails a dump of this Server outright.
+# algorithm: an older verifier fails a dump of this Server outright, and the
+# floor shown is the active key's own.
 if [[ -n "$MIN_VERIFIER_VERSION" ]]; then
   echo ""
   echo -e "    Anyone verifying this chain offline needs @agledger/verify >= ${MIN_VERIFIER_VERSION}."
   echo -e "    Tell whoever consumes your exports and dumps BEFORE they run one: an older"
   echo -e "    release fails a dump of this Server once an admin has read a record."
 fi
-if [[ -n "$ACTIVE_SIGNING_ALG" && "$ACTIVE_SIGNING_ALG" != "Ed25519" ]]; then
+if [[ "$ACTIVE_SIGNING_ALG" == "ES384" ]]; then
   echo ""
-  echo -e "  ${YELLOW}${BOLD}⚠ This Server signs with ${ACTIVE_SIGNING_ALG}, not the default Ed25519${NC}"
-  echo -e "    Federation is not available on this configuration, and agent surfaces pinned to"
-  echo -e "    Ed25519 (webhook signingAlg: ed25519) refuse with an error naming what to use."
+  echo -e "  ${YELLOW}${BOLD}⚠ This Server signs with ${ACTIVE_SIGNING_ALG}, the FIPS-mode vault key algorithm${NC}"
+  echo -e "    Federation needs an ES384 federation key on this Server and on every peer, and a"
+  echo -e "    webhook signingAlg other than ecdsa-p384-sha384 or hmac is refused with an error"
+  echo -e "    naming what to use."
   if fips_overlay_enabled; then
     echo -e "    The OpenSSL FIPS provider is active in every container (AGLEDGER_FIPS=true)."
     echo -e "    Confirm with: cd ${COMPOSE_DIR} && docker compose exec -e NODE_OPTIONS= agledger-api /nodejs/bin/node -e \\"
     echo -e "      \"console.log(require('crypto').getFips())\"   (1 means active)"
   else
-    echo -e "    This Server signs with ES256 but is NOT running the OpenSSL FIPS provider."
+    echo -e "    This Server signs with ES384 but is NOT running the OpenSSL FIPS provider."
     echo -e "    To activate it, re-run the installer with --fips."
   fi
   echo -e "    See the FIPS section of the install README."
@@ -2517,9 +2536,12 @@ if [[ "$ISSUER_NAMES_A_PORT" == true && "$CONFIGURED_ISSUER" != *":${API_HOST_PO
   echo -e "    auditor follows out of /audit-export to fetch your verification keys. It now"
   echo -e "    points at whatever else answers on that port, which may be nothing, or may be"
   echo -e "    a different Server whose published keys will not match this export."
-  echo -e "    Left alone because records signed under it may already exist. Either:"
+  echo -e "    Left alone: the database records it as the issuer, and a start under another"
+  echo -e "    value is refused. Either:"
   echo -e "      keep it   any earlier records stay consistent, new ones inherit the bad URL"
-  echo -e "      change it in ${ENV_FILE}, then: cd ${COMPOSE_DIR} && docker compose up -d"
+  echo -e "      change it call POST /v1/admin/issuer/change with {\"issuer\": \"<new URL>\"} on a"
+  echo -e "                platform key, then set it in ${ENV_FILE} and run:"
+  echo -e "                cd ${COMPOSE_DIR} && docker compose up -d"
   echo -e "                new records resolve, any earlier ones keep the old iss"
 fi
 
@@ -2528,8 +2550,11 @@ if [[ "$ISSUER_IS_LOCALHOST" == true ]]; then
   echo -e "  ${YELLOW}${BOLD}⚠ Signed issuer is a localhost default${NC}"
   echo -e "    AGLEDGER_EXTERNAL_URL=${CONFIGURED_ISSUER} is the iss signed into every record,"
   echo -e "    receipt, and cert, and it cannot be changed for records already written."
-  echo -e "    Fine for evaluation. Before notarizing records you intend to keep, set"
-  echo -e "    AGLEDGER_EXTERNAL_URL to your real https:// domain in ${ENV_FILE} and restart."
+  echo -e "    Fine for evaluation. The database has recorded it, so a restart under another"
+  echo -e "    value is refused. Before notarizing records you intend to keep, call"
+  echo -e "    POST /v1/admin/issuer/change with {\"issuer\": \"https://<your domain>\"} on a"
+  echo -e "    platform key, then set AGLEDGER_EXTERNAL_URL to it in ${ENV_FILE} and run"
+  echo -e "    cd ${COMPOSE_DIR} && docker compose up -d (a restart does not re-read .env)."
 fi
 
 echo ""

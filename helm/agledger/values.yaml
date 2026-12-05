@@ -85,7 +85,9 @@ image:
 #   Single-node clusters (e.g. one t3.medium = 2 vCPU): keep `strategy.type: Recreate`
 #     and the resource defaults below; combined api+worker requests fit in 2 vCPU.
 #   Multi-node / HA: switch `strategy` to `RollingUpdate`, set `replicaCount: 2+`,
-#     enable autoscaling, and bump resources. RollingUpdate creates new pods before
+#     enable autoscaling, and bump resources. Two or more replicas is also what
+#     renders the API PodDisruptionBudget (see `pdb`); a single replica gets none,
+#     so a node drain takes the API down until the pod reschedules. RollingUpdate creates new pods before
 #     terminating old ones, so the cluster needs ~2x per-pod CPU/memory headroom
 #     during a rollout. On a single 2 vCPU node this fails to schedule and
 #     `helm upgrade` hangs.
@@ -251,6 +253,8 @@ worker:
     capabilities:
       drop:
         - ALL
+  # Renders only with more than one worker pod, and the install notes warn
+  # when an integer minAvailable is not below that floor: see `pdb` below.
   pdb:
     enabled: false
     minAvailable: 1
@@ -439,6 +443,12 @@ database:
   # sets one. Pin a value here to be independent of the server. Same format
   # rules as idleInTxTimeoutMs: a whole number of milliseconds, no unit suffix.
   statementTimeoutMs: 0
+  # The database size, in GB (10^9 bytes), past which AGLedgerDatabaseSizeHigh
+  # fires (DATABASE_SIZE_ALERT_GB on the api and worker). The Server cannot see
+  # the volume or allocation it lives on, so set it below what that holds, with
+  # room for a week or two of growth. 0 publishes no threshold and the rule
+  # never fires. A whole number from 0 to 1000000.
+  sizeAlertGb: 0
 
 postgres:
   bundled:
@@ -459,7 +469,7 @@ postgres:
     enabled: false
     # Pinned by digest, the same reference the Compose bundled overlay pins.
     # A mirrored registry replaces the whole reference, digest included.
-    image: postgres:18-alpine@sha256:b6972e1115a4ff8eba5d7f7d19184926d1e16d7d1136ae1e1a7ebf286da0f015
+    image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
     # Server-side guards for the bundled instance, the same statement cap and
     # idle-in-transaction cap the Compose bundled-PG overlay sets.
     #
@@ -525,7 +535,8 @@ postgres:
 # Instance id
 # ---
 # AGLEDGER_INSTANCE_ID: this Server's identity. Every external anchor key is
-# written under `vault-anchors/<instanceId>/`, and with federation on it is the
+# written under `vault-anchors/<instanceId>/` or `scitt-anchors/<instanceId>/`
+# (a prefix-scoped IAM policy grants both), and with federation on it is the
 # identity peers store (`peerHubId`, a UUID). Two releases on one id and one
 # anchor bucket read each other's anchors.
 #
@@ -552,7 +563,39 @@ postgres:
 #     -o jsonpath='{.data.AGLEDGER_INSTANCE_ID}'
 # A secrets.existingSecret carrying AGLEDGER_INSTANCE_ID overrides the
 # ConfigMap's, because envFrom takes the later source.
+#
+# An upgrade that sets a value other than the one the release's ConfigMap
+# carries is refused at render, before any hook or pod moves, unless
+# instanceIdChange.confirmedId names the new value. Confirm only the id the
+# database records (after a restore, or an upgrade whose pods refused to boot):
+#   --set instanceId=<recorded> --set instanceIdChange.confirmedId=<recorded>
+# Unsetting instanceId keeps the ConfigMap's value, so it does not undo a
+# change. Under a renderer that cannot `lookup` this check does not run, and
+# preflight and the pods' boot check are the guards.
 instanceId: ""
+
+instanceIdChange:
+  confirmedId: ""
+
+# AGLEDGER_EXTERNAL_URL (config.externalUrl, or the first ingress host or route.host
+# while that is unset) is recorded in the database on the first boot, and the Server
+# refuses to boot under another value that is not an announced successor. An upgrade
+# whose derived value differs from the one the running pods' ConfigMap carries is refused
+# at render, before any pod rolls, unless confirmedUrl names exactly the new value. The
+# chart cannot see the database, so this is the operator confirming the new value is
+# meant, in one of two cases:
+#   - a change of issuer: announce it first on a Server running under the recorded one,
+#       POST /v1/admin/issuer/change {"issuer": "<new URL>"}
+#     then --set config.externalUrl=<new URL> --set issuerChange.confirmedUrl=<new URL>
+#   - setting the URL back to the issuer the database records (after a restore into a
+#     release configured for another URL, or an upgrade whose pods refused to boot):
+#     no announcement,
+#     --set config.externalUrl=<recorded> --set issuerChange.confirmedUrl=<recorded>
+# GET /v1/admin/issuer, or the post-restore Job's log, names the recorded issuer.
+# Under a renderer that cannot `lookup` (helm template, Argo CD) this check does not
+# run, and the pods' boot check is the guard.
+issuerChange:
+  confirmedUrl: ""
 
 # ---
 # Extra environment (API + worker)
@@ -570,6 +613,19 @@ instanceId: ""
 # render refuses an extraEnv entry of that name. `GET
 # /federation/v1/admin/instance` reports `configured: false` and names every
 # missing piece until the federation signing key is set.
+#
+# The federation signing key is AGLEDGER_FEDERATION_SIGNING_KEY: ML-DSA-87, or
+# ES384 under fips.enabled and to peer with a FIPS Server. Generate it with
+#   kubectl exec <api pod> -- env NODE_OPTIONS= /nodejs/bin/node \
+#     dist/scripts/generate-federation-keys.js --stdout   (--algorithm ES384)
+# An Ed25519 key from a release before 4.0.0 is refused at boot on every pod.
+# Set it as AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS beside the new key, so the
+# key history links the two, and have every peer run the handshake again. Both
+# variables go here as secretKeyRef entries (the chart-managed Secret carries
+# neither), or in the Secret secrets.existingSecret names. An inline `value` is
+# read at render, and an Ed25519 key there is refused. Otherwise the key-check
+# init container of the migration Job reads both and fails the release before
+# the migration runs, on bundled Postgres too.
 #
 # DATABASE_URL is not settable here on the managed paths: the chart's own
 # Secret already supplies it to every workload through envFrom, and a second
@@ -628,18 +684,20 @@ extraVolumeMounts: []
 # Load every key of a Secret/ConfigMap as env, cleanest when you have several
 # provisioning secrets at once.
 #
-# On the external-database path these two lists reach one more pod than the
-# api/worker Deployments: the runtime-role gate below, which is a pre-install
-# hook and so runs before Helm creates any normal resource in the release. It
-# carries them because either can hold the TLS or connection env the Server
-# talks to the database with, and a gate that connects differently from the
-# workload proves nothing. The consequence is that a Secret or ConfigMap
-# referenced here (or by a `valueFrom` in extraEnv) must ALREADY EXIST in the
-# namespace: one created by this same release, such as an umbrella chart's
-# sibling Secret, is not there yet when the hook runs, and the pod sits in
-# CreateContainerConfigError until the install times out. `helm template` and
-# `helm lint` both pass, so this only shows up at install time. Add
-# `optional: true` to the ref if you would rather the gate start without it.
+# These two lists reach two pods besides the api/worker Deployments. The
+# migration Job's key-check init container reads them to find the signing keys
+# the api and worker will read, and, on the external-database path, the
+# runtime-role gate does too: it is a pre-install hook and so runs before Helm
+# creates any normal resource in the release, and either list can hold the TLS
+# or connection env the Server talks to the database with, so a gate that
+# connects differently from the workload proves nothing. The consequence is
+# that a Secret or ConfigMap referenced here (or by a `valueFrom` in extraEnv)
+# must ALREADY EXIST in the namespace: one created by this same release, such
+# as an umbrella chart's sibling Secret, is not there yet when the hook runs,
+# and the pod sits in CreateContainerConfigError until the install times out.
+# `helm template` and `helm lint` both pass, so this only shows up at install
+# time. Add `optional: true` to the ref if you would rather the pod start
+# without it.
 extraEnvFrom: []
   # - secretRef:
   #     name: agledger-webhook-secrets
@@ -678,19 +736,21 @@ secrets:
                              # secrets.gitops above before syncing this chart from a renderer.
                              # A pinned value must be 32 characters or more: the Server refuses
                              # to boot in production on anything shorter.
-  vaultSigningKey: ""       # Key for audit vault signatures: Ed25519, or ES256 with
-                             # fips.enabled (the FIPS provider cannot use Ed25519,
-                             # and the chart refuses an Ed25519 key here under it).
+  vaultSigningKey: ""       # Key for audit vault signatures: ML-DSA-87, or ES384 with
+                             # fips.enabled (the FIPS provider cannot use ML-DSA, and
+                             # the chart refuses any other key here under it). An
+                             # Ed25519 or ES256 key from an earlier release is
+                             # refused here: it goes in vaultSigningKeyPrevious.
                              # Generate with:
                              #   kubectl run keygen --rm -it --restart=Never \
                              #     --image=agledger/agledger:<same tag this chart deploys> \
                              #     --command -- /nodejs/bin/node dist/scripts/generate-signing-key.js
-                             # and --algorithm es256 appended for fips.enabled.
+                             # and --algorithm es384 appended for fips.enabled.
                              # --command is required: it replaces the image's
                              # ENTRYPOINT instead of appending to it.
                              # Install without this value set and the chart
                              # prints the same command with the image already
-                             # filled in, --algorithm es256 included under
+                             # filled in, --algorithm es384 included under
                              # fips.enabled.
                              # Preserved across upgrades once set.
   webhookEncryptionKey: ""  # optional. When set, held to the same 32-character floor as apiKeySecret
@@ -735,7 +795,17 @@ secrets:
   # Precedence, highest first: license, license.keyFile, licenseKey.
   license: ""               # optional. Compact activation string (AGLEDGER_LICENSE)
   licenseKey: ""            # optional. Inline PEM license string (AGLEDGER_LICENSE_KEY)
-  apiKeySecretPrevious: ""  # optional. The previous API_KEY_SECRET, honoured beside the current one while keys are re-hashed. A chart-managed Secret change rolls both Deployments; with existingSecret, restart them yourself
+  # optional: the previous API_KEY_SECRET after a rotation (API_KEY_SECRET_PREVIOUS).
+  # A key presented under it authenticates, and its stored hash is rewritten
+  # under API_KEY_SECRET on that request; a provisioned key whose material the
+  # provisioning file supplies is rewritten on the next reload. The Server holds
+  # no key plaintext, so a key that is never presented keeps its old hash and
+  # stops authenticating once this is removed. GET /v1/admin/ops-summary
+  # (secretRotation.apiKeys) counts the keys re-hashed and the keys not seen
+  # since the rotation; remove this when notSeen is 0 or every key left there is
+  # one you will re-mint. A chart-managed Secret change rolls both Deployments;
+  # with existingSecret, restart them yourself.
+  apiKeySecretPrevious: ""
   # optional: the vault signing key this install has stopped signing with.
   # Registered as retired so GET /v1/verification-keys keeps publishing it and
   # everything it signed stays verifiable offline. Its window is derived from
@@ -764,13 +834,18 @@ secrets:
                              # The Secret must contain these keys (as env var names):
                              #   DATABASE_URL          (required): PostgreSQL connection string
                              #   API_KEY_SECRET        (required): HMAC key for API key hashing
-                             #   VAULT_SIGNING_KEY     (required unless signing.kmsKeyArn is set): Ed25519 key
+                             #   VAULT_SIGNING_KEY     (required unless signing.kmsKeyArn is set): ML-DSA-87 key (ES384 under fips.enabled)
                              #     for audit vault signatures
                              #   VAULT_SIGNING_KEY_PREVIOUS (optional): during a key change,
                              #     the key the running pods sign with. The first pod on the
                              #     new key signs the succession that admits it with both
                              #     keys; remove it once the old key is retired
                              #   WEBHOOK_ENCRYPTION_KEY (optional): AES key for webhook payloads
+                             #   AGLEDGER_FEDERATION_SIGNING_KEY (optional): the key a federating
+                             #     Server signs with: ML-DSA-87, or ES384 under fips.enabled
+                             #     (see extraEnv for the Ed25519 key of a release before 4.0.0)
+                             #   AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS (optional): during a
+                             #     federation key change, the key the Server held before
                              #   DATABASE_URL_MIGRATE  (optional): Owner-role URL for migrations
                              #   DATABASE_URL_DIRECT   (optional): pooler-bypassing URL for
                              #     LISTEN, session advisory locks and migrations
@@ -800,10 +875,17 @@ secrets:
 # has one). Also sets AGLEDGER_FIPS=true, so a pod whose provider did not load
 # refuses to boot instead of running on the default provider.
 #
-# The provider cannot compute Ed25519, so this requires an ES256 vault key and
-# config.allowNonDefaultSigningAlg=true (the chart refuses to render without
-# it), and the Server refuses to boot with federation keys set.
-# helm-install.sh with AGLEDGER_FIPS=true sets all of it.
+# The provider computes neither ML-DSA nor Ed25519, so this requires an ES384
+# vault key (the chart refuses to render with any other), and a federation
+# signing key, where one is set, has to be ES384 as well. The provider cannot
+# load an Ed25519, ES256 or ML-DSA key as VAULT_SIGNING_KEY_PREVIOUS either, so
+# an install whose history was signed by one moves in two stages: first an
+# ES384 VAULT_SIGNING_KEY with the old key as VAULT_SIGNING_KEY_PREVIOUS on a
+# release with fips.enabled false, then, once the old key is retired and the
+# predecessor setting removed, fips.enabled true. The predecessor has to sign
+# the succession, and the provider cannot load it. README.md, "FIPS 140 hosts",
+# has the steps and what a FIPS host can verify of that history afterwards.
+# helm-install.sh with AGLEDGER_FIPS=true generates the key.
 fips:
   enabled: false
 
@@ -860,10 +942,13 @@ marketplace:
 # whose key nothing links to the history signs nothing and reports
 # signingKey.gate "unanchored".
 #
-# The key must be asymmetric, key spec ECC_NIST_P256, usage SIGN_VERIFY. KMS
-# signs no Ed25519, so this is an ES256 chain: set
-# config.allowNonDefaultSigningAlg: true and upgrade every consumer that
-# verifies this chain (@agledger/verify 2.0.0 or newer). The pods reach
+# The key must be asymmetric, usage SIGN_VERIFY, key spec ML_DSA_87
+# (ECC_NIST_P384 on a FIPS install). An ECC_NIST_P256 key no longer signs
+# entries; it can still be previousKmsKeyArn, signing the succession that
+# admits its replacement. The Server reads the spec from GetPublicKey at boot
+# and refuses one it cannot sign with. Every consumer verifying the chain
+# needs the @agledger/verify release /v1/verification-keys names for the
+# key's algorithm (minVerifierVersion). The pods reach
 # KMS through IRSA: grant kms:GetPublicKey and kms:Sign on the key to a role
 # and name it in serviceAccount.annotations.
 #
@@ -879,13 +964,27 @@ signing:
   previousKmsKeyArn: ""     # KMS-to-KMS key change: the KMS key the running pods sign with. It signs the
                             # succession admitting kmsKeyArn and nothing else; remove it once retired.
                             # The pods need kms:GetPublicKey and kms:Sign on it for the change.
-  trustAnchors: ""          # Comma list of sha256:<hex> vault key pins the pods also trust. Recovery only:
-                            # re-joins history no key in hand links to (a lost previous key, recovery
-                            # after a leak). dist/scripts/signing-key-digest.js prints a pin.
+  trustAnchors: ""          # Comma list of sha256:<hex> vault key pins the pods also trust. Re-joins
+                            # history no key in hand links to: a lost previous key, recovery after a
+                            # leak, and on a FIPS host every vault key before the direct predecessor
+                            # of the ES384 key (deploy/README.md, "FIPS 140 hosts").
+                            # dist/scripts/signing-key-digest.js prints a pin.
   distrustedKeys: ""        # Comma list of sha256:<hex> pins of vault keys that leaked, each optionally
                             # @<RFC 3339 instant> for when: what the key signs from then (default: its
                             # retirement) counts for nothing, so a closure it signs stops cutting off the
                             # keys the pods hold. A forced retirement's response names the entry.
+  # When chain entries are signed. "per-entry" (the default) signs each one as
+  # it is written. "batched" writes record and schema chain entries unsigned,
+  # with a marker the chain hashes, and signs one Merkle head over many of them
+  # within batchMaxWaitMs (sooner once batchMaxEntries wait); an entry is then
+  # proved by its head and an inclusion proof. Batching cuts the stored
+  # signature from about 4.6 KB per entry (ML-DSA-87) to a few bytes, and KMS
+  # Sign calls to one per head. Until its head is signed an entry is protected
+  # by the database's own controls only: batchMaxWaitMs is that window.
+  # Offline verification of batched entries needs @agledger/verify 3.0.0 or later.
+  cadence: ""               # "per-entry" or "batched"; empty = per-entry
+  batchMaxWaitMs: null      # 100 to 60000 (default 1000)
+  batchMaxEntries: null     # 1 to 10000 (default 1000)
 
 # ---
 # Application Config
@@ -904,9 +1003,12 @@ config:
                     # record/receipt/cert. Cascades to the A2A agent card URL. Auto-derived
                     # from ingress.hosts[0] when ingress is enabled.
                     #
-                    # PERMANENT. Rows already written keep the issuer they were signed with,
-                    # so changing this later splits the chain into two issuers rather than
-                    # correcting anything. With nodeEnv: production and neither this value nor
+                    # Recorded at the first boot. Rows already written keep the issuer they were signed with,
+                    # and the database records the first boot's value: a pod configured with
+                    # another one (this value, or ingress.hosts[0] while this is unset)
+                    # refuses to start, logging both. A deliberate change is
+                    # POST /v1/admin/issuer/change on the running release, then an upgrade
+                    # with the new value and issuerChange.confirmedUrl set to it (see below). With nodeEnv: production and neither this value nor
                     # an ingress host, the chart REFUSES to render rather than signing a
                     # default into that field. For a single node with no domain, set it to
                     # https://localhost yourself; that is a choice the chart will not make
@@ -976,10 +1078,6 @@ config:
   #       value: "7776000"
   corsEnabled: true
   helmetEnabled: true
-  # Opt-in acknowledgment for a non-default vault signing algorithm (e.g. an
-  # ES256 key on a FIPS-mode cluster). Chain consumers need
-  # @agledger/verify 2.0.0 or newer. Maps to AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG.
-  allowNonDefaultSigningAlg: false
   nodeExtraCaCerts: ""  # Path to CA bundle inside the container.
                          # For Aurora/RDS: /etc/ssl/certs/rds-global-bundle.pem (bundled in image)
                          # For Cloud SQL or private CAs: mount your cert and set the path here
@@ -1009,6 +1107,13 @@ ingress:
   # so old targets drain promptly instead of holding the default 300s.
   # nginx example:
   #   kubernetes.io/ingress.class: nginx
+  # ingress-nginx caps a request header line at 8k by default (4 x 8k buffers),
+  # and an ephemeral cert JWS that binds an ML-DSA-87 or ML-DSA-65 agent key is
+  # longer than that on its own, before the X-Agent-Signature beside it. The
+  # cert exchange passes and every request presenting the cert gets nginx's
+  # 400 Request Header Or Cookie Too Large. Raise it in
+  # the controller's ConfigMap: large-client-header-buffers: "4 32k". The
+  # Server itself reads heads up to 64 KiB; an ALB already allows 64 KiB.
   #
   # Required whenever enabled is true. An Ingress with no rules is rejected by
   # the API server, so the chart refuses that render rather than shipping an
@@ -1055,7 +1160,7 @@ ingress:
   #
   # Because the stated case IS https at the front door, this also makes the
   # AGLEDGER_EXTERNAL_URL derived from the first ingress host https. That value
-  # is the permanent issuer signed into every record, so set config.externalUrl
+  # is the issuer signed into every record and recorded at the first boot, so set config.externalUrl
   # explicitly if this Server is genuinely published over plain HTTP.
   allowPlainHttp: false
 
@@ -1111,12 +1216,28 @@ hpa:
 # install README; it is a kubectl recipe rather than a Job, because a restore
 # has preflight questions (a superuser for the audit event trigger, the runtime
 # role gate) that an operator has to answer rather than a template.
+#
+# Nothing here is on by default. Each backup the CronJob or the pre-upgrade Job
+# completes is recorded in the database once its archive is stored, and the
+# Server reports the last one on GET /v1/admin/system-health (`backup`) and as
+# agledger_backup_last_completed_timestamp_seconds. On the bundled PostgreSQL
+# it WARNs in its log, reads degraded and sets agledger_backup_overdue (alerts
+# AGLedgerBackupStale and AGLedgerBackupNeverTaken) while the last is older
+# than BACKUP_MAX_AGE_HOURS (backup.maxAgeHours below), or none is recorded
+# that long after the install or the upgrade onto the release that records
+# backups. Backups taken any other way
+# (volume snapshots, a provider's backups) are not recorded. On an external
+# database it reports the record and never WARNs.
 # `helm test` runs one Pod that curls /health. An air-gapped cluster points
 # this at its registry's copy.
 tests:
   image: curlimages/curl:8.23.0
 
 backup:
+  # BACKUP_MAX_AGE_HOURS on the api: how old the last recorded backup may be
+  # before the Server WARNs, on the bundled PostgreSQL only. Empty leaves the
+  # Server's default; 0 turns the WARN off. A whole number from 0 to 87600.
+  maxAgeHours: ""
   cronJob:
     enabled: false
     schedule: "0 2 * * *"   # UTC
@@ -1326,6 +1447,14 @@ networkPolicy:
   # and every other VPC host, not only the load balancer.
   ingressCIDRs: []
   #  - 10.0.1.0/24
+  # Admit the api and worker pods to the EKS Pod Identity agent, at
+  # 169.254.170.23:80 and [fd00:ec2::23]:80, and nothing else on link-local.
+  # The 443 rule below keeps 169.254.0.0/16 out, so without this an install
+  # whose AWS credentials come from a Pod Identity association (KMS custody,
+  # anchoring, Marketplace) cannot fetch them and every AWS call fails. Nothing
+  # in the chart selects Pod Identity (the association lives on the cluster),
+  # so this is off by default; IRSA needs no entry, since it reaches STS on 443.
+  allowEksPodIdentity: false
   # Egress rules appended to the api and worker policies, in NetworkPolicy
   # `egress` shape. The shipped rules admit DNS, the database, the OTLP
   # collector, and 443 to public addresses only, so anything else the Server
@@ -1355,6 +1484,15 @@ networkPolicy:
 # ---
 # Pod Disruption Budget
 # ---
+# The API's budget renders only when the API runs more than one pod:
+# api.replicaCount above 1, or hpa.enabled with hpa.minReplicas above 1. On the
+# single-replica default no budget renders, because minAvailable: 1 over one pod
+# refuses every voluntary eviction and a node drain would never finish; the
+# drain evicts the pod and the Deployment reschedules it elsewhere. Keep an
+# integer minAvailable below that replica floor: one at or above it renders as
+# written, and the install notes warn that it permits no voluntary eviction
+# while every pod is up, so a node drain waits on it. worker.pdb follows the
+# same rule against worker.replicaCount or worker.autoscaling.minReplicas.
 pdb:
   enabled: true
   minAvailable: 1
@@ -1366,6 +1504,9 @@ serviceAccount:
   create: true
   name: ""
   annotations: {}           # e.g. eks.amazonaws.com/role-arn for IRSA (KMS custody, anchoring)
+  # EKS Pod Identity takes no annotation here: its association is made on the
+  # cluster. Under the shipped NetworkPolicy it also needs
+  # networkPolicy.allowEksPodIdentity=true, or the pods cannot reach its agent.
   # Mount the account's Kubernetes API token into the api, worker, migration,
   # preflight and backup pods. Off: the Server never calls the Kubernetes API,
   # and IRSA and EKS Pod Identity inject their own token. Turn it on only for a

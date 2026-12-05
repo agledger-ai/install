@@ -74,7 +74,7 @@ spec:
               command: ["/nodejs/bin/node", {{ include "agledger.permissionArgs" . }}"dist/scripts/post-restore.js", "--restore-input", "/etc/agledger/post-restore"]
               envFrom:
                 - configMapRef:
-                    name: {{ include "agledger.fullname" . }}
+                    name: {{ include "agledger.runtimeConfigMap" . }}
                 - secretRef:
                     name: {{ include "agledger.secretName" . }}
                 {{- with .Values.extraEnvFrom }}

@@ -75,7 +75,7 @@ to `exports/`. Check them as an auditor would, pinning the vault
 key the installer printed (`Vault signing key pin: sha256:<hex>`):
 
 ```bash
-npx @agledger/verify@2 exports/<releaseId>.audit-export.json \
+npx @agledger/verify@3 exports/<releaseId>.audit-export.json \
   --trust-anchor sha256:<hex> \
   --keys exports/verification-keys.json --require-supplied-keys \
   --agent-keys exports/agent-keys.json

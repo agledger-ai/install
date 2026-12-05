@@ -503,6 +503,27 @@ if [[ ${#RETIRED_SET[@]} -gt 0 ]]; then
     warn "  ${retired_line%%|*}: ${retired_line#*|}"
   done
 fi
+
+# An Ed25519 or ES256 vault key, the algorithms of earlier releases, is one the
+# new release verifies but no longer signs with: as VAULT_SIGNING_KEY it stops
+# the Server at boot, after the migration has run. Stopped here, nothing has
+# changed. The algorithm is the OID in the key's PKCS#8 DER; a key supplied
+# another way (a _FILE, an exported variable) is not read here, and the
+# Server's boot message names the same move.
+UPGRADE_KEY_ALG="$(vault_key_algorithm_of "$(get_env_value VAULT_SIGNING_KEY "$ENV_FILE")")"
+if [[ "$UPGRADE_KEY_ALG" == ed25519 || "$UPGRADE_KEY_ALG" == es256 ]]; then
+  if fips_overlay_enabled; then UPGRADE_NEW_ALG=es384; else UPGRADE_NEW_ALG=ml-dsa-87; fi
+  error "${ENV_FILE} holds an $([[ "$UPGRADE_KEY_ALG" == ed25519 ]] && echo Ed25519 || echo ES256) VAULT_SIGNING_KEY. ${TARGET_VERSION} verifies such a key but no longer"
+  error "signs with it, so it would stop at boot after migrating. Change the key first; entries already written keep"
+  error "verifying under the old one:"
+  error "  1. docker run --rm ${AGLEDGER_IMAGE}:${TARGET_VERSION} dist/scripts/generate-signing-key.js --algorithm ${UPGRADE_NEW_ALG}"
+  error "  2. in ${ENV_FILE}, move the current VAULT_SIGNING_KEY to VAULT_SIGNING_KEY_PREVIOUS (it signs the succession"
+  error "     that admits the new key), then set the new VAULT_SIGNING_KEY"
+  error "  3. re-run: ./scripts/upgrade.sh ${TARGET_VERSION}"
+  error "  4. once every process runs the new key, retire the old one and remove VAULT_SIGNING_KEY_PREVIOUS, as README.md"
+  error "     \"Switching an install that already has a chain\" describes"
+  fatal "Refusing to upgrade with a vault signing key ${TARGET_VERSION} cannot sign with. Nothing was changed."
+fi
 # A secret source this release does not read, with no signing key where the
 # containers get it from (.env, or VAULT_SIGNING_KEY exported to this script,
 # which the production overlay interpolates): the key lived in that source,
@@ -730,6 +751,99 @@ else
 names the version you are on, so your install is serving exactly as it was."
 fi
 
+# --- Issuer Gate ---
+#
+# The Server records the AGLEDGER_EXTERNAL_URL its first boot ran with and
+# refuses to boot under any other value that is not an announced successor.
+# An .env edited before this run would otherwise be found only after the
+# worker is stopped and the migration has run, as a generic unhealthy stack.
+# Asked here, while nothing has changed, on both database paths: a database
+# the check cannot reach (a stopped bundled stack, which `--no-deps` will not
+# start) is not a refusal, and the boot check stays the guard for it. An image
+# older than the check refuses the id, and is skipped the same way.
+issuer_gate() {
+  step "Checking AGLEDGER_EXTERNAL_URL against the issuer the database records"
+  local out rc=0 line
+  out="$(upgrade_image_preflight issuer 2>&1)" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    { grep -E 'Issuer:' <<<"$out" || true; } | sed 's/.*Issuer:/Issuer:/' | while IFS= read -r line; do info "$line"; done
+    return 0
+  fi
+  if grep -qE 'Issuer: .*The Server will refuse to boot' <<<"$out"; then
+    { grep -E 'Issuer:' <<<"$out" || true; } | sed 's/.*Issuer:/Issuer:/' | while IFS= read -r line; do error "$line"; done
+    echo ""
+    error "AGLEDGER_EXTERNAL_URL in ${ENV_FILE} is not the issuer this database records, so the upgraded"
+    error "Server would refuse to boot. Nothing has changed yet. Either set it back to the recorded value"
+    error "(GET /v1/admin/issuer reports it), or announce the change on the running Server with"
+    error "POST /v1/admin/issuer/change {\"issuer\": \"<new URL>\"} and re-run this upgrade."
+    fatal "Upgrade refused before anything was stopped."
+  fi
+  warn "The issuer check did not run (the ${TARGET_VERSION} image does not have it, or the database"
+  warn "did not answer). The upgraded Server compares AGLEDGER_EXTERNAL_URL at boot and names any mismatch."
+}
+issuer_gate
+
+# --- Federation Key Gate ---
+#
+# The Server takes an ML-DSA-87 or ES384 federation signing key and refuses to
+# boot with any other, so an install whose key is Ed25519 would be found only
+# after the worker is stopped and the migration has run, as a generic unhealthy
+# stack. Asked here, while nothing has changed, and only when a key is set: a
+# Server that does not federate has nothing to check. Any other failure of the
+# check is not a refusal, as for the issuer.
+federation_key_gate() {
+  local name set_somewhere=false
+  for name in AGLEDGER_FEDERATION_SIGNING_KEY AGLEDGER_FEDERATION_SIGNING_KEY_FILE; do
+    if [[ -n "${!name:-}" || -n "$(get_env_value "$name" "$ENV_FILE")" ]]; then set_somewhere=true; fi
+  done
+  [[ "$set_somewhere" == true ]] || return 0
+  step "Checking the federation signing key against what ${TARGET_VERSION} takes"
+  local out rc=0 line
+  out="$(upgrade_image_preflight federation 2>&1)" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    return 0
+  fi
+  if grep -qE 'Federation signing key: .*The Server will refuse to boot' <<<"$out"; then
+    { grep -E 'Federation signing key:' <<<"$out" || true; } | sed 's/.*Federation signing key:/Federation signing key:/' | while IFS= read -r line; do error "$line"; done
+    echo ""
+    error "The federation signing key this install is configured with is not one the upgraded Server takes,"
+    error "so it would refuse to boot. This run has stopped and changed nothing. Generate a key with the"
+    error "${TARGET_VERSION} image (add --algorithm ES384 on a FIPS install, or to peer with one):"
+    error "  docker run --rm --entrypoint /nodejs/bin/node ${AGLEDGER_IMAGE}:${TARGET_VERSION} dist/scripts/generate-federation-keys.js --stdout"
+    error "set it as AGLEDGER_FEDERATION_SIGNING_KEY, rename the current line to"
+    error "AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS so the key history links the two, and re-run this"
+    error "upgrade. Every peer then runs the handshake again with the new public key, and upgrades too:"
+    error "a Server on an earlier release cannot verify the new key's signatures."
+    fatal "Upgrade refused by the federation key check."
+  fi
+  warn "The federation key check did not run to an answer (the ${TARGET_VERSION} image does not have it, or"
+  warn "the database did not answer). The upgraded Server checks the key at boot and names any refusal."
+}
+federation_key_gate
+
+# The vault keys as the upgraded Server will read them, a _FILE and
+# VAULT_SIGNING_KEY_PREVIOUS included, held to the gate its boot applies. The
+# check on .env above reads only an inline VAULT_SIGNING_KEY.
+vault_key_gate() {
+  step "Checking the vault signing keys against what ${TARGET_VERSION} takes"
+  local out rc=0 line
+  out="$(upgrade_image_preflight vault-key 2>&1)" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    return 0
+  fi
+  if grep -qE 'VAULT_SIGNING_KEY[A-Z_]*: .*The Server will refuse to boot' <<<"$out"; then
+    { grep -E 'VAULT_SIGNING_KEY[A-Z_]*: .*The Server will refuse to boot' <<<"$out" || true; } | sed 's/.*\(VAULT_SIGNING_KEY[A-Z_]*:\)/\1/' | while IFS= read -r line; do error "$line"; done
+    echo ""
+    error "A vault signing key this install is configured with is not one the upgraded Server takes, so it"
+    error "would refuse to boot. This run has stopped and changed nothing. README.md \"Switching an install"
+    error "that already has a chain\" gives the key change, and its FIPS section the order on a FIPS host."
+    fatal "Upgrade refused by the vault key check."
+  fi
+  warn "The vault key check did not run to an answer (the ${TARGET_VERSION} image does not have it). The"
+  warn "upgraded Server checks the keys at boot and names any refusal."
+}
+vault_key_gate
+
 # --- Pre-Upgrade Backup ---
 
 step "Pre-upgrade backup"
@@ -741,13 +855,14 @@ else
     info "Running backup..."
     if ! "$BACKUP_SCRIPT"; then
       # The pgboss check waits until after the migration, which repairs the
-      # schema; pg_dump reads it through DATABASE_URL first, so a role that
-      # cannot use it stops here instead, and the refusal above names it.
-      if [[ "${USES_BUNDLED_PG}" != "true" && "$MIGRATE_REPAIRS_QUEUE_SCHEMA" == true ]]; then
+      # schema; pg_dump reads it first, as DATABASE_URL_DIRECT or DATABASE_URL
+      # when DATABASE_URL_MIGRATE is unset, so a role that cannot use it stops
+      # here instead, and the refusal above names it.
+      if [[ "${USES_BUNDLED_PG}" != "true" && "$MIGRATE_REPAIRS_QUEUE_SCHEMA" == true && -z "${DATABASE_URL_MIGRATE:-}" ]]; then
         error "If pg_dump above was refused on schema pgboss: this upgrade's migration, run with"
-        error "AGLEDGER_APP_ROLE_PASSWORD set, gives agledger_app that schema back, but the backup reads it first"
-        error "through DATABASE_URL. Back up as the schema's owner (DATABASE_URL_MIGRATE) yourself and re-run with"
-        error "--skip-backup, or grant the role what the refusal names."
+        error "AGLEDGER_APP_ROLE_PASSWORD set, gives agledger_app that schema back, but the backup reads it first,"
+        error "through $(session_database_url_var). Set DATABASE_URL_MIGRATE to the schema owner's URL, which backup.sh"
+        error "then dumps through, and re-run; or re-run with --skip-backup, or grant the role what the refusal names."
       fi
       fatal "Backup failed. Fix the issue or use --skip-backup to proceed without a backup (not recommended)."
     fi

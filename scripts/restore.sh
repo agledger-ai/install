@@ -418,53 +418,143 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
   # Parsed in a subshell so the runtime connection's variables cannot linger in
   # the environment the restore connection then runs under.
   RUNTIME_IDENTITY="$(pg_env_from_url "${DATABASE_URL}" >/dev/null \
-    && printf '%s\n%s\n%s\n%s\n' "${PGDATABASE:-}" "${PGUSER:-}" "${PGHOST:-}" "${PGPORT:-5432}")" \
+    && printf '%s\n%s\n' "${PGDATABASE:-}" "${PGUSER:-}")" \
     || die "DATABASE_URL is not a postgres:// URL."
   TARGET_DB="$(sed -n 1p <<<"${RUNTIME_IDENTITY}")"
   RUNTIME_ROLE="$(sed -n 2p <<<"${RUNTIME_IDENTITY}")"
-  RUNTIME_HOST="$(sed -n 3p <<<"${RUNTIME_IDENTITY}")"
-  RUNTIME_PORT="$(sed -n 4p <<<"${RUNTIME_IDENTITY}")"
   [[ -n "${TARGET_DB}" ]] || die "DATABASE_URL names no database (expected postgres://user:pass@host:port/DBNAME)."
+  # Behind a pooler, DATABASE_URL names the pooler's database alias and
+  # DATABASE_URL_DIRECT names the server's own database, so the name the
+  # restore connection falls back to, when its URL names none, is the direct
+  # string's.
+  if [[ -n "${DATABASE_URL_DIRECT:-}" ]]; then
+    DIRECT_DB="$(pg_env_from_url "${DATABASE_URL_DIRECT}" >/dev/null && printf '%s' "${PGDATABASE:-}")" \
+      || die "DATABASE_URL_DIRECT is not a postgres:// URL."
+    [[ -n "${DIRECT_DB}" ]] || die "DATABASE_URL_DIRECT names no database (expected postgres://user:pass@host:port/DBNAME)."
+    TARGET_DB="${DIRECT_DB}"
+  fi
+  if [[ -n "${DATABASE_URL_MIGRATE:-}" ]]; then
+    pg_env_from_url "${DATABASE_URL_MIGRATE}" >/dev/null 2>&1 || die "DATABASE_URL_MIGRATE is not a postgres:// URL."
+  fi
 
-  # Use DATABASE_URL_MIGRATE if available (owner role for DDL), else DATABASE_URL.
+  # The first of DATABASE_URL_MIGRATE (the owner role, for the DDL),
+  # DATABASE_URL_DIRECT and DATABASE_URL: pg_restore holds one session for the
+  # whole run, which a transaction-mode pooler does not keep. See
+  # session_database_url_var.
   #
   # The connection moves into the environment: it keeps the password out of
   # argv, and it is what makes `-d postgres` later reach the maintenance
   # database on the customer's server. Passed as a positional alongside -d, the
   # URL is consumed as a *username* and the drop/recreate silently runs against
   # libpq's defaults instead.
-  RESTORE_URL="${DATABASE_URL_MIGRATE:-${DATABASE_URL}}"
-  pg_env_from_url "${RESTORE_URL}" || die "DATABASE_URL_MIGRATE is not a postgres:// URL."
+  RESTORE_URL_VAR="$(session_database_url_var)"
+  RESTORE_URL="${!RESTORE_URL_VAR}"
+  pg_env_from_url "${RESTORE_URL}" || die "${RESTORE_URL_VAR} is not a postgres:// URL."
+  [[ -n "${PGDATABASE:-}" ]] || { PGDATABASE="${TARGET_DB}"; export PGDATABASE; }
+  RESTORE_DB="${PGDATABASE}"
   # A verified connection needs the CA the Server verifies with, for the host
   # psql below and for a container pg_restore alike.
   pg_env_root_cert
   trap pg_root_cert_cleanup EXIT
 
-  # The two URLs must name the same database on the same server. Only the name
-  # was ever compared, and the name is the half that matches by accident: the
-  # engine's default is `agledger` on every install, so a DATABASE_URL_MIGRATE
-  # left pointing at a different host (a copy-paste from another environment,
-  # a stale line after a migration) passes a name check, passes the
-  # is-this-an-AGLedger-database check (it IS one), and gets dropped. The
-  # backup is read from DATABASE_URL and the drop is issued on
-  # DATABASE_URL_MIGRATE, so the two being different servers means destroying
-  # one install and not restoring the other, with nothing in the run naming the
-  # host it hit.
-  if ! pg_endpoints_match "${PGHOST:-}" "${PGPORT:-}" "${RUNTIME_HOST}" "${RUNTIME_PORT}"; then
-    log "DATABASE_URL_MIGRATE points at ${PGHOST:-?}:${PGPORT:-5432}."
-    log "DATABASE_URL points at ${RUNTIME_HOST}:${RUNTIME_PORT}."
-    log "The restore reads the backup for one install and would DROP the database on the other."
-    die "Refusing to restore across two servers. Point both URLs at the same PostgreSQL server."
+  # --- Is the restore connection's database the one the Server serves from? ---
+  #
+  # The backup's revocations are read through DATABASE_URL, the Server serves
+  # from it, and the DROP is issued on the restore connection, so every URL this
+  # install sets has to reach one database. Hosts and names cannot show that: a
+  # pooler in DATABASE_URL has its own host, port and database alias, and a URL
+  # left pointing at the server the database moved off names the same
+  # `agledger` on a host that still answers. The database's own identity can:
+  # the cluster's system identifier and the database's OID (database_token_sql),
+  # read through each URL that is set. The database dropped and recreated is the
+  # one the restore connection reads that identity from.
+  #
+  # A database that does not exist yet answers no identity through any URL.
+  # That is a restore onto a fresh server, and nothing is dropped: it goes ahead
+  # when the restore connection's server says the database is absent and no
+  # other URL reaches one either.
+  IDENTITY_SQL="$(database_token_sql);
+SELECT current_database();"
+  # Prints the identity and the database name, one per line, as the URL in the
+  # variable named by $1 reaches them; $2 is the file its errors go to.
+  database_identity_via() {
+    local url_var="$1" err="$2"
+    ( pg_env_from_url "${!url_var}" >/dev/null 2>"${err}" || exit 1
+      [[ -n "${PGDATABASE:-}" ]] || { PGDATABASE="${TARGET_DB}"; export PGDATABASE; }
+      pg_env_root_cert 2>"${err}" || exit 1
+      rc=0
+      psql -qX -v ON_ERROR_STOP=1 -tA <<<"${IDENTITY_SQL}" 2>"${err}" || rc=$?
+      pg_root_cert_cleanup
+      exit "${rc}" )
+  }
+  # One pair of variables per URL (IDENTITY_TOKEN_<var>, IDENTITY_DB_<var>)
+  # rather than an associative array, which bash 3.2 (macOS) does not have.
+  IDENTITY_ERR_DIR="$(mktemp -d)"
+  IDENTITY_READ=()
+  IDENTITY_FAILED=()
+  for url_var in DATABASE_URL DATABASE_URL_DIRECT DATABASE_URL_MIGRATE; do
+    [[ -n "${!url_var:-}" ]] || continue
+    identity_token=""
+    if identity="$(database_identity_via "${url_var}" "${IDENTITY_ERR_DIR}/${url_var}")"; then
+      identity_token="$(sed -n 1p <<<"${identity}" | tr -d '[:space:]')"
+    fi
+    if is_database_token "${identity_token}"; then
+      printf -v "IDENTITY_TOKEN_${url_var}" '%s' "${identity_token}"
+      printf -v "IDENTITY_DB_${url_var}" '%s' "$(sed -n 2p <<<"${identity}")"
+      IDENTITY_READ+=("${url_var}")
+    else
+      [[ -s "${IDENTITY_ERR_DIR}/${url_var}" ]] \
+        || printf 'answered "%s", which is not a database identity\n' "${identity:-nothing}" > "${IDENTITY_ERR_DIR}/${url_var}"
+      IDENTITY_FAILED+=("${url_var}")
+    fi
+  done
+  RESTORE_TOKEN_VAR="IDENTITY_TOKEN_${RESTORE_URL_VAR}"
+  RESTORE_DB_VAR="IDENTITY_DB_${RESTORE_URL_VAR}"
+
+  if [[ -z "${!RESTORE_TOKEN_VAR:-}" ]]; then
+    TARGET_ABSENT="$(psql -qX -v ON_ERROR_STOP=1 -d postgres -tA -v db="${RESTORE_DB}" \
+      <<<"SELECT count(*) FROM pg_database WHERE datname = :'db';" 2>/dev/null)" || TARGET_ABSENT=""
+    if [[ "${TARGET_ABSENT}" == 0 && ${#IDENTITY_READ[@]} -eq 0 ]]; then
+      log "\"${RESTORE_DB}\" does not exist on ${PGHOST}:${PGPORT:-5432}, and no URL this install sets reaches"
+      log "  a database, so this is a restore onto a fresh server: nothing is dropped, and the restore creates it."
+    else
+      log "Could not read the identity of the database ${RESTORE_URL_VAR} reaches, the one this restore would"
+      log "  drop and recreate, so nothing shows it is the database DATABASE_URL serves from:"
+      while IFS= read -r probe_line; do log "  ${probe_line}"; done < "${IDENTITY_ERR_DIR}/${RESTORE_URL_VAR}"
+      rm -rf "${IDENTITY_ERR_DIR}"
+      refuse_untouched "Fix ${RESTORE_URL_VAR} and re-run."
+    fi
+  else
+    for url_var in ${IDENTITY_FAILED[@]+"${IDENTITY_FAILED[@]}"}; do
+      log "Could not read the identity of the database ${url_var} reaches, so nothing shows it is the"
+      log "  database ${RESTORE_URL_VAR} reaches, the one this restore would drop and recreate:"
+      while IFS= read -r probe_line; do log "  ${probe_line}"; done < "${IDENTITY_ERR_DIR}/${url_var}"
+      rm -rf "${IDENTITY_ERR_DIR}"
+      refuse_untouched "Fix ${url_var} and re-run."
+    done
+    for url_var in "${IDENTITY_READ[@]}"; do
+      token_var="IDENTITY_TOKEN_${url_var}"
+      db_var="IDENTITY_DB_${url_var}"
+      [[ "${!token_var}" == "${!RESTORE_TOKEN_VAR}" ]] && continue
+      log "${url_var} reaches database \"${!db_var}\", identity ${!token_var} (system identifier:OID)."
+      log "${RESTORE_URL_VAR} reaches database \"${!RESTORE_DB_VAR}\", identity ${!RESTORE_TOKEN_VAR}."
+      log "  They are two databases. The restore would DROP the one ${RESTORE_URL_VAR} reaches, while the Server"
+      log "  goes on using the one ${url_var} reaches and the revocations to carry across are read through"
+      log "  DATABASE_URL. A URL left pointing at the server the database moved off is the usual cause."
+      rm -rf "${IDENTITY_ERR_DIR}"
+      refuse_untouched "Point ${url_var} and ${RESTORE_URL_VAR} at the same database and re-run."
+    done
+    TARGET_DB="${!RESTORE_DB_VAR}"
+    PGDATABASE="${TARGET_DB}"; export PGDATABASE
+    log "Every database URL this install sets reaches one database, \"${TARGET_DB}\" (${!RESTORE_TOKEN_VAR})."
   fi
-  if [[ -n "${PGDATABASE:-}" && "${PGDATABASE}" != "${TARGET_DB}" ]]; then
-    die "DATABASE_URL_MIGRATE names database \"${PGDATABASE}\" but DATABASE_URL names \"${TARGET_DB}\". They must be the same database."
-  fi
+  rm -rf "${IDENTITY_ERR_DIR}"
 
   # The host steps connect through libpq, which takes the CA from PGSSLROOTCERT
   # (set just above), and pass. The revocation read, the runtime-role check and
   # the migration run node in the Server image, whose driver refuses this one
   # string before it connects; the last two run after the drop.
-  for url_var in DATABASE_URL DATABASE_URL_MIGRATE; do
+  for url_var in DATABASE_URL DATABASE_URL_DIRECT DATABASE_URL_MIGRATE; do
     [[ -n "${!url_var:-}" ]] || continue
     if db_url_driver_refuses "${!url_var}"; then
       log "${url_var} combines uselibpqcompat=true with sslmode=verify-ca and no sslrootcert."
@@ -486,7 +576,9 @@ fi
 # On a cluster restore the database is the cluster's, reached from this host,
 # and nothing mounts a CA into the containers this run starts: they see only
 # what the image carries. A CA named by an exported NODE_EXTRA_CA_CERTS, or by
-# sslrootcert in either URL, that exists on this host is mounted read-only at
+# sslrootcert in DATABASE_URL, DATABASE_URL_DIRECT or DATABASE_URL_MIGRATE
+# (each container takes one of them: the migration the first of the last two,
+# then DATABASE_URL), that exists on this host is mounted read-only at
 # the same path, so the containers verify with the file the host steps did. A
 # path not on this host is left to the image (the AWS RDS / Aurora bundle is
 # at /etc/ssl/certs/rds-global-bundle.pem). A Compose install is left alone:
@@ -498,6 +590,7 @@ if [[ "${CLUSTER_RESTORE}" == true && "${USES_BUNDLED_PG}" == "false" ]]; then
     CONTAINER_CA_ARGS+=(-v "${ca_path}:${ca_path}:ro")
   done < <(container_ca_mounts "${NODE_EXTRA_CA_CERTS:-}" \
              "$(urldecode "$(db_url_query_param "${DATABASE_URL:-}" sslrootcert)")" \
+             "$(urldecode "$(db_url_query_param "${DATABASE_URL_DIRECT:-}" sslrootcert)")" \
              "$(urldecode "$(db_url_query_param "${DATABASE_URL_MIGRATE:-}" sslrootcert)")")
   for ca_path in ${CONTAINER_CA_ARGS[@]+"${CONTAINER_CA_ARGS[@]}"}; do
     [[ "${ca_path}" == -v ]] && continue
@@ -848,11 +941,21 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
         log "  and a Server connecting as \"${PGBOSS_OWNER}\" would stop at boot on"
         log "  'permission denied for schema pgboss'."
         log ""
-        log "  Pass both URLs, the way the Server takes them:"
-        log "    DATABASE_URL          as \"${PGBOSS_OWNER}\", the role the API and Worker connect as"
-        log "    DATABASE_URL_MIGRATE  as \"${PGUSER:-?}\", the owner the restore and the migration run as"
-        log "  If this install now serves as \"${PGUSER:-?}\" on purpose, set DATABASE_URL_MIGRATE to the"
-        log "  same URL as DATABASE_URL to say so."
+        log "  Give the owner a URL of its own, the way the Server takes them:"
+        if [[ "${RESTORE_URL_VAR}" == DATABASE_URL_DIRECT ]]; then
+          log "    DATABASE_URL and DATABASE_URL_DIRECT  as \"${PGBOSS_OWNER}\", the role the API and Worker connect"
+          log "                                          as, through the pooler and to the server directly"
+          log "    DATABASE_URL_MIGRATE                  as \"${PGUSER:-?}\", the owner the restore and the migration"
+          log "                                          run as, to the server directly (the host and port in"
+          log "                                          DATABASE_URL_DIRECT), never through the pooler"
+          log "  If this install now serves as \"${PGUSER:-?}\" on purpose, set DATABASE_URL_MIGRATE to the"
+          log "  same URL as DATABASE_URL_DIRECT to say so."
+        else
+          log "    DATABASE_URL          as \"${PGBOSS_OWNER}\", the role the API and Worker connect as"
+          log "    DATABASE_URL_MIGRATE  as \"${PGUSER:-?}\", the owner the restore and the migration run as"
+          log "  If this install now serves as \"${PGUSER:-?}\" on purpose, set DATABASE_URL_MIGRATE to the"
+          log "  same URL as DATABASE_URL to say so."
+        fi
         refuse_untouched
       fi
     fi
@@ -1113,7 +1216,14 @@ if [[ "${REVOCATION_OUTCOME}" == unavailable ]]; then
     # Everything but the revocation lines themselves, which went to the file
     # the replay reads; the log is removed with the rest of the scratch space.
     : > "${REVOCATIONS_FILE}"
-    if [[ "${SKIP_REVOCATIONS}" == true ]]; then
+    # An image from before next_xid (2.0.0, 2.1.0) refuses the flag while
+    # reading its arguments, before it reads anything. It cannot compare this
+    # archive's position, so nothing can show the database carried on from the
+    # backup: the same answer as an archive that records no next_xid.
+    if grep -q 'Unknown or incomplete argument: --next-xid' "${RESTORE_TMP}/revocations-export.log" 2>/dev/null; then
+      REVOCATION_OUTCOME=unproven
+      REVOCATION_SOURCE_NOTE="The installed image predates next_xid, which this archive records, so it cannot compare the database about to be replaced against the backup."
+    elif [[ "${SKIP_REVOCATIONS}" == true ]]; then
       log "WARN: could not read revocations out of \"${TARGET_DB}\". --skip-revocations: going on without"
       log "      them; the closing notes say what to compare instead. The read printed:"
       while IFS= read -r export_line; do log "        ${export_line}"; done \
@@ -1332,9 +1442,11 @@ if [[ "${TRIGGER_COUNT}" == "0" ]]; then
   log ""
   log "      It is layer 2 of the tamper model, the DDL guard: it refuses an in-band DROP of"
   log "      audit_vault, every monthly audit_vault_* partition, vault_checkpoints,"
-  log "      scitt_entries, org_admin_reads, org_admin_reads_checkpoints,"
+  log "      scitt_entries, scitt_tree_heads, org_admin_reads, org_admin_reads_checkpoints,"
   log "      org_admin_read_sequences, org_admin_read_export_manifests,"
-  log "      vault_signing_keys, vault_key_statements and federation_key_statements."
+  log "      vault_signing_keys, vault_key_statements, vault_history_seals,"
+  log "      vault_history_seal_leaves, vault_batch_heads, vault_batch_leaves"
+  log "      and federation_key_statements."
   log ""
   log "      Layer 1 (the row-level DML triggers) is unaffected: UPDATE, DELETE and TRUNCATE on"
   log "      those tables are still refused. So are the signed checkpoints and, where enabled,"
@@ -1563,7 +1675,12 @@ cluster_post_restore_notes() {
   log ""
   log "  The get prints succeeded=1 when the steps ran, and the log says what they found: the"
   log "  revocations re-applied, the marker the next boot turns into a RESTORE_EPOCH entry, and the"
-  log "  anchor comparison. A rewind it finds refuses chain writes until acknowledged at"
+  log "  anchor comparison. It also names the issuer the restored database signs under when the"
+  log "  release's config.externalUrl differs: the api and worker refuse to boot under another value,"
+  log "  so set it first: helm upgrade --reuse-values --set config.externalUrl=<that value>"
+  log "  --set issuerChange.confirmedUrl=<that value> (the second flag tells the chart this change of"
+  log "  its ConfigMap's URL back to the recorded issuer is meant; the log prints the full command)."
+  log "  A rewind it finds refuses chain writes until acknowledged at"
   log "  POST /v1/admin/vault/rewind/acknowledge. failed=1 means the steps did not run; fix what the"
   log "  log names and create another Job under a new name from the same Secret, which is the same"
   log "  restore. An empty PR means the release renders no post-restore CronJob (postRestore.enabled)."
@@ -1983,16 +2100,33 @@ post_restore_steps() {
   if [[ "${REVOCATION_OUTCOME}" == exported ]]; then
     replay_args=(--replay-revocations -)
   fi
+  local identity_args=(${BACKUP_IDENTITY_ARGS[@]+"${BACKUP_IDENTITY_ARGS[@]}"})
   set +e
-  "${COMPOSE[@]}" run --rm --no-deps -T -e NODE_OPTIONS= ${CONTAINER_CA_ARGS[@]+"${CONTAINER_CA_ARGS[@]}"} \
-    --entrypoint /nodejs/bin/node agledger-api \
-    dist/scripts/post-restore.js \
-    --marker-id "${THIS_PROJECT}-${RESTORE_MARKER_SUFFIX}" \
-    --restored-at "${RESTORE_STARTED_AT}" \
-    --archive "$(basename "${TARBALL}")" \
-    ${BACKUP_IDENTITY_ARGS[@]+"${BACKUP_IDENTITY_ARGS[@]}"} \
-    ${replay_args[@]+"${replay_args[@]}"} < "${REVOCATIONS_FILE}" 2>&1 | tee "${out}"
-  rc=${PIPESTATUS[0]}
+  run_post_restore_js() {
+    "${COMPOSE[@]}" run --rm --no-deps -T -e NODE_OPTIONS= ${CONTAINER_CA_ARGS[@]+"${CONTAINER_CA_ARGS[@]}"} \
+      --entrypoint /nodejs/bin/node agledger-api \
+      dist/scripts/post-restore.js \
+      --marker-id "${THIS_PROJECT}-${RESTORE_MARKER_SUFFIX}" \
+      --restored-at "${RESTORE_STARTED_AT}" \
+      --archive "$(basename "${TARBALL}")" \
+      ${identity_args[@]+"${identity_args[@]}"} \
+      ${replay_args[@]+"${replay_args[@]}"} < "${REVOCATIONS_FILE}" 2>&1 | tee "${out}"
+    rc=${PIPESTATUS[0]}
+  }
+  run_post_restore_js
+  # An image older than this kit (a restore back to the release before an
+  # upgrade) refuses the backup's identity here while reading its arguments,
+  # before it touches the database: 2.2.0 takes it only with
+  # --export-revocations, and 2.0.0 and 2.1.0 do not know --next-xid at all. Run it again without: the marker, the anchor comparison and the
+  # revocation replay all still happen, and only the record of which archive
+  # this database came from is left off the marker.
+  if [[ ${rc} -ne 0 && ${#identity_args[@]} -gt 0 ]] \
+    && grep -qE 'pass them with --export-revocations|Unknown or incomplete argument: --(database-token|next-xid|wal-lsn)' "${out}"; then
+    log "The ${SERVING_VERSION} image does not record the backup's identity on the restore marker;"
+    log "  running the post-restore step again without it."
+    identity_args=()
+    run_post_restore_js
+  fi
   set -e
   if [[ "${REVOCATION_OUTCOME}" == exported ]]; then
     if grep -q '^Revocations replayed onto the restored database:' "${out}"; then
@@ -2028,6 +2162,55 @@ post_restore_steps() {
     log "WARN: the post-restore step did not report the restored database's instance id. If this host's"
     log "      compose/.env names a different AGLEDGER_INSTANCE_ID than the database does, the Server"
     log "      refuses to boot and names both values."
+  fi
+
+  # The issuer the RESTORED database signs under, reconciled the same way.
+  #
+  # The Server refuses to boot when AGLEDGER_EXTERNAL_URL is neither the issuer
+  # the database recorded nor a pending successor it announced. A rebuilt host's .env names whatever the
+  # installer was given there, so the database wins here too, and the value
+  # .env held is printed beside it with the procedure that moves the Server to
+  # it. A database that records no issuer (a backup from a release that did
+  # not) leaves .env alone: the first boot records what it names.
+  if grep -q '^POST_RESTORE_ISSUER=' "${out}"; then
+    local restored_issuer pending_issuer env_issuer
+    restored_issuer="$(sed -n 's/^POST_RESTORE_ISSUER=//p' "${out}" | tr -d '\r' | tail -1)"
+    pending_issuer="$(sed -n 's/^POST_RESTORE_PENDING_ISSUER=//p' "${out}" | tr -d '\r' | tail -1)"
+    env_issuer="$(get_env_value AGLEDGER_EXTERNAL_URL "${COMPOSE_DIR}/.env")"
+    if [[ -z "${restored_issuer}" ]]; then
+      log "The restored database records no issuer; the first boot records AGLEDGER_EXTERNAL_URL=${env_issuer:-<unset>} as it."
+    elif [[ "${env_issuer}" == "${restored_issuer}" ]]; then
+      :
+    elif [[ -n "${pending_issuer}" && "${env_issuer}" == "${pending_issuer}" ]]; then
+      log "NOTICE: the restored database signs under ${restored_issuer} and records a pending change to"
+      log "  ${pending_issuer}, which compose/.env names: the first boot under it completes that change and"
+      log "  signs an ISSUER_CHANGED entry."
+      if [[ "${NO_START:-false}" == true ]]; then
+        log "  To stay on ${restored_issuer} instead: set AGLEDGER_EXTERNAL_URL=${restored_issuer} in compose/.env,"
+        log "  start the stack (docker compose up -d), and withdraw the change with"
+        log "  POST /v1/admin/issuer/change/withdraw before anything boots under ${pending_issuer}."
+      else
+        log "  This run starts the stack next, so the change completes on this start. Going back to"
+        log "  ${restored_issuer} afterwards is a change of its own: POST /v1/admin/issuer/change with"
+        log "  {\"issuer\": \"${restored_issuer}\"}, then set AGLEDGER_EXTERNAL_URL=${restored_issuer} in compose/.env"
+        log "  and run docker compose up -d."
+      fi
+    else
+      upsert_env_var AGLEDGER_EXTERNAL_URL "${restored_issuer}" "${COMPOSE_DIR}/.env"
+      export AGLEDGER_EXTERNAL_URL="${restored_issuer}"
+      log "NOTICE: compose/.env now sets AGLEDGER_EXTERNAL_URL=${restored_issuer}, the issuer the restored"
+      log "  database records as the issuer it signs under; it was ${env_issuer:-<unset>}. The Server"
+      log "  refuses to boot under any other value that is not a pending successor the database announced."
+      if [[ -n "${env_issuer}" ]]; then
+        log "  To move this Server to ${env_issuer}: once it is up, call POST /v1/admin/issuer/change with"
+        log "  {\"issuer\": \"${env_issuer}\"} on a platform key, then set AGLEDGER_EXTERNAL_URL=${env_issuer} in"
+        log "  compose/.env and run docker compose up -d (a restart does not re-read .env). The first boot"
+        log "  under it completes the change."
+      fi
+    fi
+  else
+    log "WARN: the post-restore step did not report the issuer the restored database signs under. If"
+    log "      compose/.env sets another AGLEDGER_EXTERNAL_URL, the Server refuses to boot and names both."
   fi
 
   case "${rc}" in

@@ -11,7 +11,7 @@ validation uses.
 Prerequisites: a test install with the types registered (`register.sh`), the system of
 record up (`sor/setup.sh`; the driver seeds it), an admin key, `jq` for `register.sh`,
 Python 3.11+, and the published verifier (`agledger-verify`, the `@agledger/verify` package,
-2.1.0 or later) on PATH.
+3.0.0 or later) on PATH.
 
     export AGLEDGER_API_URL=... AGLEDGER_API_KEY=...
     oq/run.sh oq-$(date +%Y%m%d)

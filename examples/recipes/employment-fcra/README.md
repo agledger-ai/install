@@ -118,7 +118,7 @@ The things worth knowing before you adapt it.
 
 ### The honesty boundary: what this does, and does not, do
 
-AGLedger is a notary, not a guard. Every order, adjudication, assessment, notice, and decision is
+AGLedger keeps the record; it does not stand guard. Every order, adjudication, assessment, notice, and decision is
 recorded, attributed to a signing identity, hash-chained, and offline-verifiable. AGLedger does
 **not** run the background check, judge whether the reviewer's Green-factors reasoning was
 adequate, or decide whether the adverse action was justified; the CRA renders the adjudication,

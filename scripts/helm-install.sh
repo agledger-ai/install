@@ -34,6 +34,9 @@
 #   works inside an enclave. --chart also takes a local .tgz, which is what
 #   `helm pull` produces on the connected side.
 #     --chart ./agledger-chart-X.Y.Z.tgz --image registry.internal/agledger --version X.Y.Z
+#   --version is the chart version. A mirror that tags the image differently
+#   (a tag that is not X.Y.Z) names it with --image-tag, and the chart and the
+#   key-generation pod both run that tag.
 #   The chart runs three more images with their own values; pass them through:
 #     --set postgres.bundled.image=... --set backup.image=... --set tests.image=...
 #   Signatures are on Docker Hub and nowhere else, so a mirrored chart or image
@@ -53,6 +56,9 @@ DEFAULT_CHART="oci://registry-1.docker.io/agledger/agledger-chart"
 DEFAULT_IMAGE_REPO="agledger/agledger"
 CHART="${AGLEDGER_HELM_CHART:-$DEFAULT_CHART}"
 IMAGE_REPO="${AGLEDGER_HELM_IMAGE:-$DEFAULT_IMAGE_REPO}"
+# The image tag, when it is not the chart version. Empty means the image runs
+# at --version (or at the chart's appVersion when no version is named).
+IMAGE_TAG="${AGLEDGER_HELM_IMAGE_TAG:-}"
 RELEASE="agledger"
 NAMESPACE="default"
 DB_URL=""
@@ -96,6 +102,7 @@ installer_command() {
 SELF="$(installer_command "$0")"
 
 info()  { echo "  [*] $*"; }
+error() { echo "  [!] $*" >&2; }
 fatal() { echo "  [!] $*" >&2; exit 1; }
 
 usage() {
@@ -111,7 +118,8 @@ usage() {
     --db <url>            External PostgreSQL connection string
     --bundled             Use the chart's bundled PostgreSQL
     --external-url <url>  Public URL this Server is reachable at. Signed into
-                          every record as the issuer, and permanent. Required
+                          every record as the issuer and recorded at the first
+                          boot; changing it takes the issuer change procedure. Required
                           on a first install with no terminal to ask on.
     --namespace <ns>      Kubernetes namespace (default: default)
     --release <name>      Helm release name (default: agledger)
@@ -125,8 +133,12 @@ usage() {
                           Takes an oci:// reference on your own registry, or a
                           local agledger-chart-X.Y.Z.tgz from `helm pull`.
     --image <repo>        Image repository (default: agledger/agledger). Point
-                          it at your mirror; pass --version too, so the mirror's
-                          tag is the one the chart runs.
+                          it at your mirror; pass --version (or --image-tag)
+                          too, so the mirror's tag is the one the chart runs.
+    --image-tag <tag>     Image tag, apart from the chart version. For a mirror
+                          whose tags are not the chart's version. The chart and
+                          the key-generation pod both run it. Without it the
+                          image runs at --version.
     --marketplace <id>    AWS Marketplace product id
     --ca-cert <path>      Database TLS root CA inside the container
                           (default: /etc/ssl/certs/rds-global-bundle.pem).
@@ -149,11 +161,12 @@ usage() {
   Environment:
     AGLEDGER_REQUIRE_VERIFY=true    refuse to install when signatures cannot
                                     be checked. Set this in production and CI.
-    AGLEDGER_SIGNING_ALGORITHM      ed25519 (default) or es256 for FIPS hosts.
+    AGLEDGER_SIGNING_ALGORITHM      ml-dsa-87 (default), ml-dsa-65 or es384.
     AGLEDGER_FIPS=true              run every pod under the image's FIPS
-                                    provider (fips.enabled). Implies es256.
+                                    provider (fips.enabled). Implies es384.
     AGLEDGER_HELM_CHART             same as --chart.
     AGLEDGER_HELM_IMAGE             same as --image.
+    AGLEDGER_HELM_IMAGE_TAG         same as --image-tag.
 
   Air-gapped: point --chart and --image at your enclave's copies. The release
   signatures are on Docker Hub, so neither can be checked from in there; verify
@@ -237,6 +250,7 @@ while [[ $# -gt 0 ]]; do
     --no-ca-cert)   CA_CERT="none"; shift ;;
     --chart)        CHART="$2"; shift 2 ;;
     --image)        IMAGE_REPO="$2"; shift 2 ;;
+    --image-tag)    IMAGE_TAG="$2"; shift 2 ;;
     --skip-verify)  export AGLEDGER_SKIP_VERIFY=true; shift ;;
     *)              EXTRA_ARGS+=("$1"); shift ;;
   esac
@@ -259,7 +273,7 @@ verify_ref() {
   fi
   if ! command -v cosign >/dev/null 2>&1; then
     [[ "${AGLEDGER_REQUIRE_VERIFY:-false}" == "true" ]] \
-      && fatal "cosign not installed and AGLEDGER_REQUIRE_VERIFY=true. Install cosign 3.x: https://docs.sigstore.dev/system_config/installation/"
+      && fatal "cosign not installed and AGLEDGER_REQUIRE_VERIFY=true. Install cosign 3.x: https://docs.sigstore.dev/cosign/system_config/installation/"
     info "cosign not installed, cannot verify ${label}. Install cosign 3.x for supply-chain verification. Proceeding UNVERIFIED."
     return 0
   fi
@@ -375,7 +389,7 @@ if helm status "$RELEASE" --namespace "$NAMESPACE" >/dev/null 2>&1 \
   # defaulting to https://localhost over the permanent issuer of a live chain.
   # Refuse rather than guess.
   if ! helm get values "$RELEASE" --namespace "$NAMESPACE" -o yaml >"$RELEASE_VALUES" 2>/dev/null; then
-    fatal "Release '${RELEASE}' exists in namespace '${NAMESPACE}' but its values could not be read, and this run would have to guess what it already holds. The issuer is permanent, so it stops instead of guessing. Check: helm get values ${RELEASE} --namespace ${NAMESPACE}"
+    fatal "Release '${RELEASE}' exists in namespace '${NAMESPACE}' but its values could not be read, and this run would have to guess what it already holds. The issuer is recorded in the database and a different one refuses to boot, so it stops instead of guessing. Check: helm get values ${RELEASE} --namespace ${NAMESPACE}"
   fi
   info "Release '${RELEASE}' already exists in namespace '${NAMESPACE}'; reconciling it in place."
 fi
@@ -592,7 +606,8 @@ fi
 # Verify the chart and the image before installing / running them.
 # Resolve the image to a digest and verify THAT (not the mutable tag), so the
 # keygen pod below runs exactly the bytes we verified, with no verify-then-repoint gap.
-IMG_REF="${IMAGE_REPO}${VERSION:+:$VERSION}"
+IMAGE_REF_TAG="${IMAGE_TAG:-$VERSION}"
+IMG_REF="${IMAGE_REPO}${IMAGE_REF_TAG:+:$IMAGE_REF_TAG}"
 
 # A release signature is an OCI referrer on Docker Hub. `helm pull` writes a
 # .tgz that carries none, and every way of copying an image to a mirror drops
@@ -618,8 +633,10 @@ if [[ "$CHART_MIRRORED" == true || "$IMAGE_MIRRORED" == true ]] \
   fatal "Then re-run without AGLEDGER_REQUIRE_VERIFY; this run will say that it verified nothing."
 fi
 
-if [[ -n "$VERSION" ]]; then
-  if [[ "$CHART_MIRRORED" == true ]]; then
+if [[ -n "$VERSION" || -n "$IMAGE_TAG" ]]; then
+  if [[ -z "$VERSION" ]]; then
+    :
+  elif [[ "$CHART_MIRRORED" == true ]]; then
     info "Chart ${CHART} is not the signed Docker Hub chart. NOTHING VERIFIES IT on this run."
   else
     verify_ref "registry-1.docker.io/agledger/agledger-chart:$VERSION" "Helm chart"
@@ -628,12 +645,12 @@ if [[ -n "$VERSION" ]]; then
     info "Image ${IMAGE_REPO} is a mirror, and the release signature does not travel with one."
     info "NOTHING VERIFIES IT on this run. Check it with scripts/verify-release.sh."
   else
-    IMG_DIGEST=$(resolve_dockerhub_digest agledger/agledger "$VERSION")
+    IMG_DIGEST=$(resolve_dockerhub_digest agledger/agledger "$IMAGE_REF_TAG")
     if [[ "${IMG_DIGEST:-}" == sha256:* ]]; then
       verify_ref "registry-1.docker.io/agledger/agledger@$IMG_DIGEST" "container image"
       IMG_REF="agledger/agledger@$IMG_DIGEST"
     else
-      verify_ref "registry-1.docker.io/agledger/agledger:$VERSION" "container image"
+      verify_ref "registry-1.docker.io/agledger/agledger:$IMAGE_REF_TAG" "container image"
     fi
   fi
 elif [[ "${AGLEDGER_SKIP_VERIFY:-false}" != "true" ]] && [[ "${AGLEDGER_REQUIRE_VERIFY:-false}" == "true" ]]; then
@@ -828,7 +845,7 @@ set_value_of() {
 # run's --version sets it.
 RUN_IMAGE_TAG=""
 RUN_IMAGE_TAG_FROM=""
-if [[ "$RELEASE_EXISTS" == true ]] && [[ "$VERSION_GIVEN" != true ]]; then
+if [[ "$RELEASE_EXISTS" == true ]] && [[ "$VERSION_GIVEN" != true ]] && [[ -z "$IMAGE_TAG" ]]; then
   RUN_IMAGE_TAG="$(set_value_of image.tag)"
   RUN_IMAGE_TAG_FROM="set"
   if [[ -z "$RUN_IMAGE_TAG" ]]; then
@@ -908,9 +925,9 @@ operator_set_issuer() {
 }
 
 # The issuer the existing release publishes, or empty. Read for one purpose:
-# saying out loud that a --external-url which differs from it splits the chain
-# rather than corrects it. Rows already written keep the issuer they were signed
-# with, and helm will apply the change without comment.
+# saying out loud that a --external-url which differs from it is a change of
+# issuer, which the chart refuses at render unless it was announced. Rows
+# already written keep the issuer they were signed with.
 #
 # Only the explicit config.externalUrl is read back. A release whose issuer is
 # derived from an ingress or a Route publishes a host, not a URL, and the scheme
@@ -928,16 +945,16 @@ release_issuer() {
 }
 
 # The Server's published identity. AGLEDGER_EXTERNAL_URL is the issuer (`iss`)
-# signed into every record, receipt and certificate, and it is permanent: rows
-# already written keep the issuer they were signed with, so changing it later
-# splits the chain rather than correcting it. The chart refuses to render a
+# signed into every record, receipt and certificate, and the database records it
+# on the first boot: rows already written keep it, a different value refuses to
+# boot, and moving off it takes the change procedure. The chart refuses to render a
 # production install that supplies neither this nor an ingress host, which is
 # why this asks rather than defaulting quietly.
 #
 # With nobody to ask, it refuses instead of taking the prompt's default. Every
 # other prompt here has a default that can be changed on a re-run; this one is
 # signed into the chain the first boot writes, so an unattended install with no
-# --external-url would make https://localhost the permanent issuer of a Server
+# --external-url would make https://localhost the recorded issuer of a Server
 # that has a domain. Saying https://localhost on purpose is one flag.
 #
 # The refusal is for the run where nothing at all speaks to the issuer. The
@@ -975,8 +992,8 @@ elif [[ -z "$TTY_IN" ]]; then
 else
   echo ""
   echo "  Public URL this Server will be reachable at."
-  echo "    Signed into every record as the issuer. Permanent: it cannot be"
-  echo "    changed for rows already written."
+  echo "    Signed into every record as the issuer and recorded at the first boot;"
+  echo "    moving off it later takes the issuer change procedure."
   echo "    Press Enter for https://localhost if this node has no domain yet."
   echo ""
   ask EXTERNAL_URL "  External URL [https://localhost]: " "https://localhost" "--external-url <url>"
@@ -990,31 +1007,33 @@ if [[ -n "$EXTERNAL_URL" ]]; then
   info "Chain issuer: ${EXTERNAL_URL}"
   PRIOR_ISSUER="$(release_issuer)"
   if [[ -n "$PRIOR_ISSUER" && "$PRIOR_ISSUER" != "$EXTERNAL_URL" ]]; then
-    info "The release currently publishes ${PRIOR_ISSUER}. Rows already written keep it,"
-    info "so this is a second issuer on one chain, not a correction of the first."
+    info "The release currently publishes ${PRIOR_ISSUER}. The chart refuses this change unless it"
+    info "was announced: POST /v1/admin/issuer/change {\"issuer\": \"${EXTERNAL_URL}\"} on the running"
+    info "release, then re-run with --set issuerChange.confirmedUrl=${EXTERNAL_URL}. Rows already written keep the old one."
   fi
 fi
 
 # Generate vault signing key using the AGLedger container.
-# AGLEDGER_SIGNING_ALGORITHM: ed25519 (default) or es256. es256 is for
-# FIPS-mode clusters, whose providers cannot compute Ed25519; it also sets the
-# AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG acknowledgment via extraEnv (chain
-# consumers need @agledger/verify >= 2.0.0, as on any 2.x install).
+# AGLEDGER_SIGNING_ALGORITHM: ml-dsa-87 (default), ml-dsa-65 or es384. es384
+# is for FIPS-mode clusters, whose providers compute neither ML-DSA nor
+# Ed25519. Chain consumers need @agledger/verify >= 3.0.0 for any of the
+# three. The key is always made by the image: host OpenSSL below 3.5 has no
+# ML-DSA.
 FIPS="${AGLEDGER_FIPS:-false}"
 case "$FIPS" in
   true|false) ;;
   *) fatal "AGLEDGER_FIPS must be true or false, got: ${FIPS}" ;;
 esac
 if [[ "$FIPS" == true ]]; then
-  [[ "${AGLEDGER_SIGNING_ALGORITHM:-es256}" == es256 ]] \
-    || fatal "AGLEDGER_FIPS=true needs an ES256 vault key: the FIPS provider cannot compute Ed25519. Unset AGLEDGER_SIGNING_ALGORITHM or set it to es256."
-  SIGNING_ALGORITHM=es256
+  [[ "${AGLEDGER_SIGNING_ALGORITHM:-es384}" == es384 ]] \
+    || fatal "AGLEDGER_FIPS=true needs an ES384 vault key: the FIPS provider computes neither ML-DSA nor Ed25519. Unset AGLEDGER_SIGNING_ALGORITHM or set it to es384."
+  SIGNING_ALGORITHM=es384
 else
-  SIGNING_ALGORITHM="${AGLEDGER_SIGNING_ALGORITHM:-ed25519}"
+  SIGNING_ALGORITHM="${AGLEDGER_SIGNING_ALGORITHM:-ml-dsa-87}"
 fi
 case "$SIGNING_ALGORITHM" in
-  ed25519|es256) ;;
-  *) fatal "AGLEDGER_SIGNING_ALGORITHM must be ed25519 or es256, got: ${SIGNING_ALGORITHM}" ;;
+  ml-dsa-87|ml-dsa-65|es384) ;;
+  *) fatal "AGLEDGER_SIGNING_ALGORITHM must be ml-dsa-87, ml-dsa-65 or es384, got: ${SIGNING_ALGORITHM}" ;;
 esac
 # Whether the vault signing key already exists somewhere this install will read
 # it from. `--set-file` beats the chart's own `lookup`-based preservation (helm
@@ -1073,7 +1092,7 @@ keygen_pull_failure() {
 }
 
 # The pin of a base64 DER private key: the SHA-256 of its SPKI, as
-# generate-signing-key.js prints it. Empty when openssl cannot derive it.
+# generate-signing-key.js prints it. Empty when openssl cannot derive it (OpenSSL below 3.5 cannot read an ML-DSA key).
 vault_key_pin_of() {
   local hex
   command -v openssl >/dev/null 2>&1 || return 0
@@ -1100,15 +1119,31 @@ elif release_holds_vault_key; then
       -o jsonpath='{.data.VAULT_SIGNING_KEY}' 2>/dev/null | base64 --decode 2>/dev/null || true)"
     [[ -n "$REUSED_VAULT_KEY" ]] && VAULT_KEY_PIN="$(vault_key_pin_of "$REUSED_VAULT_KEY")"
   fi
-  # 06 03 2b 65 70 is the DER-encoded Ed25519 OID (1.3.101.112) every
-  # Ed25519 PKCS#8 key carries. The FIPS provider cannot parse such a key, so
-  # the pods would come up unable to sign.
-  if [[ "$FIPS" == true && -n "${REUSED_VAULT_KEY:-}" ]] \
-     && printf '%s' "$REUSED_VAULT_KEY" | base64 --decode 2>/dev/null | od -An -tx1 | tr -d ' \n' | grep -q '06032b6570'; then
-    error "AGLEDGER_FIPS=true was requested, but the release's vault signing key is Ed25519,"
-    error "which the FIPS provider cannot use. Rotate to an ES256 key first, as README.md"
-    error "\"Switching an install that already has a chain\" describes, then re-run."
-    fatal "Refusing to activate FIPS against a key the provider cannot use."
+  # The algorithm of a PKCS#8 key is the OID in its AlgorithmIdentifier:
+  # Ed25519 06 03 2b 65 70, P-256 06 08 2a 86 48 ce 3d 03 01 07, P-384
+  # 06 05 2b 81 04 00 22. Ed25519 and P-256 keys no longer sign entries, so
+  # pods given one stop at boot; it belongs in vaultSigningKeyPrevious. The
+  # FIPS provider computes only the P-384 one.
+  if [[ -n "${REUSED_VAULT_KEY:-}" ]]; then
+    REUSED_KEY_HEX="$(printf '%s' "$REUSED_VAULT_KEY" | base64 --decode 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+    REUSED_KEY_LEGACY=""
+    case "$REUSED_KEY_HEX" in
+      *06032b6570*) REUSED_KEY_LEGACY="Ed25519" ;;
+      *06082a8648ce3d030107*) REUSED_KEY_LEGACY="ES256 (P-256)" ;;
+    esac
+    if [[ -n "$REUSED_KEY_LEGACY" ]]; then
+      error "The release's vault signing key is ${REUSED_KEY_LEGACY}. This release verifies such a key but no longer"
+      error "signs with it, so the pods would stop at boot. Move it to secrets.vaultSigningKeyPrevious"
+      error "and set a new secrets.vaultSigningKey, as README.md \"Switching an install that already"
+      error "has a chain\" describes, then re-run."
+      fatal "Refusing to upgrade against a vault signing key the Server cannot sign with."
+    fi
+    if [[ "$FIPS" == true && "$REUSED_KEY_HEX" != *06052b81040022* ]]; then
+      error "AGLEDGER_FIPS=true was requested, but the release's vault signing key is not ES384 (P-384),"
+      error "the only vault key algorithm the FIPS provider computes. Rotate to an ES384 key first, as"
+      error "README.md \"Switching an install that already has a chain\" describes, then re-run."
+      fatal "Refusing to activate FIPS against a key the provider cannot use."
+    fi
   fi
 else
   info "Generating ${SIGNING_ALGORITHM} vault signing key..."
@@ -1175,42 +1210,19 @@ else
     else
       echo "      (nothing at all)" >&2
     fi
-    # A key made locally would get past this step and leave the install to fail
-    # on the same pull at the first hook Job, minutes later and less clearly.
+    # Name the pull failure here: the install would otherwise fail on the same
+    # pull at the first hook Job, minutes later and less clearly.
     if [[ -n "$KEYGEN_PULL_FAILURE" ]]; then
       fatal "The cluster cannot pull ${IMG_REF} (${KEYGEN_PULL_FAILURE}). The api, worker and every hook Job run this image, so nothing was installed. Fix the image reference, or the nodes' access to the registry (imagePullSecrets, a mirror, egress), then run this installer again."
-    fi
-    # Fallback: generate locally with openssl if available.
-    #
-    # `openssl base64 -A` for the single-line encode, NOT `base64 -w0 || base64`.
-    # -w0 is GNU-only, and that fallback is a trap in this script specifically:
-    # `A | B || C` groups as `(A|B) || C`, so on macOS the bare `base64` runs with
-    # the SCRIPT'S stdin, which under `curl ... | bash` is the rest of the script.
-    # It swallows the remainder and the run dies silently, having already created
-    # the keygen pod. openssl is guaranteed here (it is this branch's condition)
-    # and -A is portable.
-    if command -v openssl >/dev/null 2>&1; then
-      info "Generating key locally with openssl..."
-      if [[ "$SIGNING_ALGORITHM" == "es256" ]]; then
-        VAULT_KEY=$(openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 2>/dev/null | openssl pkcs8 -topk8 -nocrypt -outform DER 2>/dev/null | openssl base64 -A 2>/dev/null)
-      else
-        VAULT_KEY=$(openssl genpkey -algorithm ed25519 2>/dev/null | openssl pkey -outform DER 2>/dev/null | openssl base64 -A 2>/dev/null)
-      fi
-      # The pin is the SHA-256 of the key's SPKI, as generate-signing-key.js prints it.
-      if [[ -n "$VAULT_KEY" ]]; then
-        VAULT_KEY_PIN_HEX=$(printf '%s' "$VAULT_KEY" | openssl base64 -d -A 2>/dev/null \
-          | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | openssl dgst -sha256 -r 2>/dev/null | cut -d' ' -f1 || true)
-        [[ "$VAULT_KEY_PIN_HEX" =~ ^[0-9a-f]{64}$ ]] && VAULT_KEY_PIN="sha256:${VAULT_KEY_PIN_HEX}"
-      fi
     fi
   fi
 
   # --set-file, not --set: an argument is world-readable through `ps` and
   # /proc for the length of the install, and this is the private key every
   # record on the chain is signed with.
-  [[ -n "$VAULT_KEY" ]] || fatal "Could not generate vault signing key. Generate one and pass it as a file:
+  [[ -n "$VAULT_KEY" ]] || fatal "Could not generate a vault signing key. Only the AGLedger image makes one (host OpenSSL below 3.5 has no ML-DSA, and a key from it would not match the algorithm the Server signs with). Generate it with the image and pass it as a file:
     umask 077
-    openssl genpkey -algorithm ed25519 | openssl pkey -outform DER | openssl base64 -A > vault-signing-key
+    docker run --rm ${IMG_REF} dist/scripts/generate-signing-key.js --algorithm ${SIGNING_ALGORITHM} | sed -n 's/^VAULT_SIGNING_KEY=//p' | tr -d '\\n' > vault-signing-key
     ${SELF} --set-file secrets.vaultSigningKey=./vault-signing-key ..."
 
   info "Vault signing key generated"
@@ -1307,11 +1319,6 @@ fi
 if [[ -n "$EXTERNAL_URL" ]]; then
   HELM_CMD+=(--set-file "config.externalUrl=${SECRET_DIR}/external-url")
 fi
-if [[ "$SIGNING_ALGORITHM" == "es256" ]]; then
-  # Dedicated chart value; never claim an extraEnv index an operator's own
-  # values file or --set could collide with.
-  HELM_CMD+=(--set config.allowNonDefaultSigningAlg=true)
-fi
 if [[ "$FIPS" == true ]]; then
   HELM_CMD+=(--set fips.enabled=true)
 fi
@@ -1346,14 +1353,20 @@ fi
 # chart version over the release's own image.tag moves a re-run meant to fix a
 # CA onto an image the mirror may not hold. Left unset,
 # --reset-then-reuse-values keeps the tag the release runs.
+#
+# --image-tag names the image tag itself, on a mirror or on Docker Hub, and
+# takes the place of --version for it.
 if [[ "$IMAGE_REPO" != "$DEFAULT_IMAGE_REPO" ]]; then
   HELM_CMD+=(--set "image.repository=${IMAGE_REPO}")
-  if [[ -n "$VERSION" ]] && { [[ "$VERSION_GIVEN" == true ]] || [[ "$RELEASE_EXISTS" != true ]]; }; then
-    HELM_CMD+=(--set "image.tag=${VERSION}")
-  fi
+fi
+if [[ -n "$IMAGE_TAG" ]]; then
+  HELM_CMD+=(--set "image.tag=${IMAGE_TAG}")
+elif [[ "$IMAGE_REPO" != "$DEFAULT_IMAGE_REPO" ]] \
+  && [[ -n "$VERSION" ]] && { [[ "$VERSION_GIVEN" == true ]] || [[ "$RELEASE_EXISTS" != true ]]; }; then
+  HELM_CMD+=(--set "image.tag=${VERSION}")
 fi
 if [[ -n "$RUN_IMAGE_TAG" && "$RUN_IMAGE_TAG_FROM" == release ]]; then
-  info "Keeping the image tag the release already runs: ${RUN_IMAGE_TAG}. Pass --version to move it."
+  info "Keeping the image tag the release already runs: ${RUN_IMAGE_TAG}. Pass --version or --image-tag to move it."
 fi
 
 # DB_URL first, in the same order the database decision above announces it:
@@ -1499,10 +1512,21 @@ report_preflight() {
   # and the half that gets truncated is the remedy.
   kubectl logs "${pod:-$job}" --namespace "$NAMESPACE" --tail=-1 2>&1 | sed 's/^/  /' >&2 || true
   echo "" >&2
-  echo "  Migrations are applied and no workload was created, so fixing this costs" >&2
-  echo "  nothing but a re-run. Apply what the report asks for, then run this" >&2
-  echo "  installer again: it reconciles the release in place and does not need" >&2
-  echo "  it removed first, so nothing already written is lost." >&2
+  if [[ "$RELEASE_EXISTS" == true ]]; then
+    # An upgrade: the pods read the runtime ConfigMap, which Helm writes only
+    # after every hook passes, so a refused upgrade leaves it as it was.
+    echo "  Migrations are applied and no Deployment was rolled: the pods already running" >&2
+    echo "  keep serving, and any of them that restarts (a scale-out, a drain, an OOM)" >&2
+    echo "  starts under the ConfigMap it was serving with, which is written only once" >&2
+    echo "  every check passes. The chart Secret is written before the checks, so a secret" >&2
+    echo "  value this run changed is already in place for such a restart. Apply what the" >&2
+    echo "  report asks for and run this installer again." >&2
+  else
+    echo "  Migrations are applied and no workload was created, so fixing this costs" >&2
+    echo "  nothing but a re-run. Apply what the report asks for, then run this" >&2
+    echo "  installer again: it reconciles the release in place and does not need" >&2
+    echo "  it removed first, so nothing already written is lost." >&2
+  fi
 }
 
 # What the database check warned about on a run that passed it. A warning does
@@ -1580,7 +1604,7 @@ report_migrate() {
   pod="$(kubectl get pod --namespace "$NAMESPACE" \
       -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=migrate" \
       --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -1 || true)"
-  log="$(kubectl logs "${pod:-$job}" --namespace "$NAMESPACE" --tail=-1 2>&1 || true)"
+  log="$(kubectl logs "${pod:-$job}" --namespace "$NAMESPACE" --tail=-1 --all-containers=true 2>&1 || true)"
   # The migrate CLI exits 65 (EX_DATAERR) when the database's recorded
   # baseline is another build's. That refusal is the one no re-run clears, so
   # the closing advice differs for it.
@@ -1603,7 +1627,7 @@ report_migrate() {
     echo "  The migration Job (${job#job/}) did not pass. Its report:" >&2
   fi
   echo "" >&2
-  echo "    kubectl logs ${job} --namespace $NAMESPACE --tail=-1" >&2
+  echo "    kubectl logs ${job} --namespace $NAMESPACE --tail=-1 --all-containers=true" >&2
   echo "" >&2
   # shellcheck disable=SC2001  # multi-line sed, parameter expansion not equivalent
   echo "$log" | sed 's/^/  /' >&2
@@ -2179,6 +2203,19 @@ if [[ -n "$INSTANCE_ID" ]]; then
   echo "    Pin it in the values file you keep for this release, because on secrets.existingSecret"
   echo "    the chart refuses to render without it:"
   echo "       instanceId: \"$INSTANCE_ID\""
+  echo ""
+fi
+if [[ "$FIPS" == true ]]; then
+  echo "    FIPS: every pod runs with the image's OpenSSL FIPS provider (fips.enabled, AGLEDGER_FIPS=true),"
+  echo "    and the vault signing key is ES384. Confirm the provider loaded (1 means active):"
+  echo "       kubectl exec $API_DEPLOY -n $NAMESPACE -- env NODE_OPTIONS= /nodejs/bin/node -e \\"
+  echo "         \"console.log(require('crypto').getFips())\""
+  echo "    GET /v1/conformance reports the same answer as capabilities.fipsMode."
+  echo "    See the FIPS section of the install README."
+  echo ""
+elif [[ "$SIGNING_ALGORITHM" == es384 ]]; then
+  echo "    This Server signs with ES384, but its pods are NOT running the OpenSSL FIPS provider."
+  echo "    To activate it, re-run this installer with AGLEDGER_FIPS=true."
   echo ""
 fi
 echo "    Documentation: https://agledger.ai/docs"

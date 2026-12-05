@@ -3,7 +3,7 @@
   "category": "settlement",
   "defaultGateMode": "principal",
   "displayName": "Settlement Decision (human override)",
-  "description": "The human-verdict path for a settlement that EXCEEDS delegated authority. You only open this record after meridian-authority-band-v1 returned FAILED (over-band) or a fraud/SIU/injury flag forces human review. AI recommends; a human supervisor renders the verdict. There is no agent-asserted `withinBand` boolean here on purpose; band membership was already decided by the engine on the band-check record (referenced by authorityBandCheckRef). Because reaching this type means the amount is over-band, an overrideJustification is unconditionally required. | Separation of duties: the accept/reject verdict MUST be rendered by a SEPARATE principal identity (the human supervisor agent key), NOT the performer agent that submitted the recommendation. One agent that both recommends and renders the verdict self-attests the gate and defeats the control.",
+  "description": "The human-verdict path for a settlement that EXCEEDS delegated authority. You only open this record after meridian-authority-band-v1 returned FAILED (over-band) or a fraud/SIU/injury flag forces human review. AI recommends; a human supervisor renders the verdict. There is no agent-asserted `withinBand` boolean here on purpose; band membership was decided on the band-check record named in authorityBandCheckRef. The engine does not resolve or compare that reference, so the orchestrator must pass the band check that actually decided this claim. Because reaching this type means the amount is over-band, an overrideJustification is unconditionally required. | Separation of duties: the accept/reject verdict MUST be rendered by a SEPARATE principal identity (the human supervisor agent key), NOT the performer agent that submitted the recommendation. The engine accepts principal == performer on create (it shows selfPrincipal: true); separation is the deployment's job, through key provisioning. One agent that both recommends and renders the verdict self-attests the gate and defeats the control.",
   "recordSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -40,7 +40,7 @@
       },
       "appealOfRef": {
         "type": "string",
-        "description": "Optional. recordId of the original settlement-outcome being appealed; recording the appeal as a fresh human re-determination that supersedes the original (the original chain stays intact).",
+        "description": "Optional. recordId of the original settlement-outcome being appealed; the appeal is recorded as a fresh human re-determination. The Server does not read this field, so the original is not marked superseded and its chain stays intact.",
         "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
       }
     }

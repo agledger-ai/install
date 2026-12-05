@@ -63,7 +63,8 @@ reasons against the submitted payload makes a user-vs-regulator divergence detec
 - **Conditional-required DSA reasons** (enforced at structural validation, write-time). At least one
   decision type (visibility / monetary / provision / account) must be present; an `ILLEGAL_CONTENT`
   ground requires a legal ground plus explanation; an `INCOMPATIBLE_CONTENT` ground requires the term
-  plus explanation. A determination missing these is rejected and the record does not advance. The
+  plus explanation. A determination missing these is a 201 completion carrying `structuralValidation: INVALID`, not a
+  rejection: the record still reads `ACTIVE`, and `record.completion_invalid` is the event. The
   appeal type mirrors the rule (an upheld verdict requires its basis; a reversal requires the
   reinstatement action).
 - **Statement-to-user binding.** `statement-of-reasons-issued-v1.statementHash` is the sha256 of the
@@ -76,7 +77,7 @@ The things worth knowing before you adapt it.
 
 ### The honesty boundary: what this does, and does not, do
 
-AGLedger is a notary, not a guard. Every enforcement decision, statement, submission, and appeal is
+AGLedger keeps the record; it does not stand guard. Every enforcement decision, statement, submission, and appeal is
 recorded, attributed to a signing identity, hash-chained, and offline-verifiable, but a field like
 `automatedDecision` is **self-attested**: AGLedger binds the claim to whoever signed it, it does not
 verify the claim is true. An operator who lies about whether an AI made the call, or who skips the

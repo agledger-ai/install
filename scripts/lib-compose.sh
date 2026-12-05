@@ -340,29 +340,32 @@ preflight_unknown_only_ids() {
 
 # What kind of failure a preflight report holds, so the text printed under it
 # names the one that happened: `boot` when a `Boot configuration` check failed
-# (a value the Server refuses at config load, which no grant fixes), `role` when
-# any other check failed (privileges, connection, role passwords, topology,
-# pg-boss), both space-separated when both did, and nothing when the report
-# carries no failed check at all (preflight crashed before printing one).
+# (a value the Server refuses at config load, which no grant fixes), `issuer`
+# when the `Issuer` check failed (an AGLEDGER_EXTERNAL_URL the database does not
+# record, which no grant fixes either), `role` when any other check failed
+# (privileges, connection, role passwords, topology, pg-boss), the kinds found
+# space-separated in that order, and nothing when the report carries no failed
+# check at all (preflight crashed before printing one).
 #
 # A failed check prints as `  ✗ <name>: <detail>`, the mark wrapped in colour
 # codes, so the name is read from after the mark and its trailing reset.
 preflight_failure_kinds() {
-  local line rest boot=false role=false
+  local line rest boot=false issuer=false role=false kinds=()
   while IFS= read -r line; do
     [[ "$line" == *"✗"* ]] || continue
     rest="${line#*✗}"
     rest="${rest#$'\033'\[0m}"
     rest="${rest# }"
-    if [[ "${rest%%:*}" == "Boot configuration" ]]; then boot=true; else role=true; fi
+    case "${rest%%:*}" in
+      "Boot configuration") boot=true ;;
+      "Issuer") issuer=true ;;
+      *) role=true ;;
+    esac
   done <<< "$1"
-  if [[ "$boot" == true && "$role" == true ]]; then
-    printf 'boot role'
-  elif [[ "$boot" == true ]]; then
-    printf 'boot'
-  elif [[ "$role" == true ]]; then
-    printf 'role'
-  fi
+  [[ "$boot" == true ]] && kinds+=(boot)
+  [[ "$issuer" == true ]] && kinds+=(issuer)
+  [[ "$role" == true ]] && kinds+=(role)
+  printf '%s' "${kinds[*]-}"
 }
 
 # One attempt: runs the gate through the runner function named in $1 over the
@@ -992,7 +995,8 @@ SSM_PREFIX|every secret is read from its own variable or the <NAME>_FILE sibling
 SSM_PARAMETERS|every secret is read from its own variable or the <NAME>_FILE sibling
 VAULT_SECRET_PATH|every secret is read from its own variable or the <NAME>_FILE sibling
 AGLEDGER_SUPPORT_BUNDLE_URL|a support bundle is fetched with GET /v1/admin/support-bundle or scripts/support-bundle.sh and sent by the operator
-SWAGGER_UI_ENABLED|/docs redirects to the hosted API reference; /openapi.json serves the spec'
+SWAGGER_UI_ENABLED|/docs redirects to the hosted API reference; /openapi.json serves the spec
+AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG|every algorithm the vault key can be (ML-DSA-87, ML-DSA-65, ES384) boots without an opt-in; an Ed25519 or ES256 key no longer signs entries and goes in VAULT_SIGNING_KEY_PREVIOUS'
 
 # The retired variables $1 (an env file) sets, one `<name>|<instead>` line each.
 retired_env_set() {
@@ -1176,6 +1180,25 @@ parse_signing_key() {
   sed -n 's/^VAULT_SIGNING_KEY=\([^[:space:]][^[:space:]]*\).*/\1/p' | head -1
 }
 
+# The algorithm of a base64 PKCS#8 private key, from the OID in its
+# AlgorithmIdentifier: Ed25519 06 03 2b 65 70, P-256 06 08 2a 86 48 ce 3d 03
+# 01 07, P-384 06 05 2b 81 04 00 22, ML-DSA-65 and ML-DSA-87 06 09 60 86 48 01
+# 65 03 04 03 12 and 13. Prints ed25519, es256, es384, ml-dsa-65 or ml-dsa-87;
+# prints nothing for an empty value or one that is not a key it knows.
+vault_key_algorithm_of() {
+  local hex
+  [[ -n "$1" ]] || return 0
+  hex="$(printf '%s' "$1" | base64 --decode 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)"
+  case "$hex" in
+    *06032b6570*) echo ed25519 ;;
+    *06082a8648ce3d030107*) echo es256 ;;
+    *06052b81040022*) echo es384 ;;
+    *0609608648016503040312*) echo ml-dsa-65 ;;
+    *0609608648016503040313*) echo ml-dsa-87 ;;
+  esac
+  return 0
+}
+
 # Read the pin (sha256:<hex> of the public key's SPKI) out of the same output.
 # It is what an auditor holds out of band to verify this install's key
 # statements from; printed at install time because this is when the key is
@@ -1210,6 +1233,26 @@ urldecode() {
 # *username* and host, port and password fall back to libpq defaults. With the
 # connection in the environment, `-d postgres` selects that database.
 #
+# The variable naming the connection a session-holding client takes on an
+# external database: DATABASE_URL_MIGRATE, then DATABASE_URL_DIRECT, then
+# DATABASE_URL, the precedence the migration takes in docker-compose.yml and
+# the chart. pg_dump and pg_restore hold one session for the whole run (a
+# snapshot, SET, locks), which a transaction-mode pooler in front of
+# DATABASE_URL does not keep; the owner role in DATABASE_URL_MIGRATE also reads
+# every schema, pgboss included. Prints the variable's name, not its value, so
+# a message can name it without printing the password.
+#
+# Usage: var="$(session_database_url_var)"; url="${!var}"
+session_database_url_var() {
+  if [[ -n "${DATABASE_URL_MIGRATE:-}" ]]; then
+    echo DATABASE_URL_MIGRATE
+  elif [[ -n "${DATABASE_URL_DIRECT:-}" ]]; then
+    echo DATABASE_URL_DIRECT
+  else
+    echo DATABASE_URL
+  fi
+}
+
 # Usage: pg_env_from_url "$DATABASE_URL"   (exports; call in a subshell to scope)
 pg_env_from_url() {
   local url="$1"
@@ -1403,7 +1446,7 @@ node_ca_docker_args() {
 #                            first pg_client_run or pg_server_major)
 pg_env_root_cert() {
   case "${PGSSLMODE:-}" in verify-ca|verify-full) ;; *) return 0 ;; esac
-  local path="${PGSSLROOTCERT:-}" source="sslrootcert in DATABASE_URL"
+  local path="${PGSSLROOTCERT:-}" source="sslrootcert in the database URL in use"
   # libpq's own name for the OS trust store, not a file; nothing to resolve.
   [[ "$path" == "system" ]] && return 0
   if [[ -z "$path" ]]; then
@@ -1565,27 +1608,6 @@ pg_client_run() {
     ${net[@]+"${net[@]}"} "${PG_CLIENT_IMAGE_REPO:-postgres}:${server_major}-alpine" "$tool" "$@"
 }
 
-# Do two connection endpoints name the same PostgreSQL server?
-#
-# Asked because a restore reads one URL and writes another: the backup comes
-# from DATABASE_URL and the DROP is issued on DATABASE_URL_MIGRATE. The database
-# NAME matches by accident on every install (the engine's default is `agledger`
-# everywhere), so the name is not the part worth comparing; the host is.
-#
-# An omitted port is 5432, and the loopback spellings are one host: those are
-# the two ways two identical endpoints are written differently, and a false
-# refusal here stops a restore that should run.
-#
-# Usage: pg_endpoints_match "$host_a" "$port_a" "$host_b" "$port_b"
-pg_endpoints_match() {
-  local host_a="$1" port_a="${2:-5432}" host_b="$3" port_b="${4:-5432}"
-  [[ -n "$port_a" ]] || port_a=5432
-  [[ -n "$port_b" ]] || port_b=5432
-  case "$host_a" in localhost|127.0.0.1|::1|"") host_a=localhost ;; esac
-  case "$host_b" in localhost|127.0.0.1|::1|"") host_b=localhost ;; esac
-  [[ "$host_a" == "$host_b" && "$port_a" == "$port_b" ]]
-}
-
 # Is this file a PostgreSQL custom-format archive?
 #
 # A backup that cannot be read is worth nothing, and the two ways this file has
@@ -1608,7 +1630,9 @@ pg_dump_magic_ok() {
 
 # Which physical database a backup is taken from: the cluster's system
 # identifier (written once by initdb) and the database's OID in that cluster,
-# as `<sysid>:<oid>`. backup.sh records it as database_token in
+# as `<sysid>:<oid>`. restore.sh reads it through every database URL an
+# install sets and refuses before the drop when two of them answer
+# differently. backup.sh records it as database_token in
 # backup-metadata, and restore.sh carries revocations across out of a database
 # that answers with the same value, or one whose latest restore marker names
 # this backup (a restore that completed from it). A database restore.sh created
@@ -1644,6 +1668,32 @@ is_next_xid() {
 # written before next_xid was recorded carries in its place.
 is_wal_lsn() {
   [[ "${1:-}" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]
+}
+
+# The statement a backup runs once its archive is stored, recording it in
+# system_identity where the Server reads it (GET /v1/admin/system-health
+# backup, agledger_backup_last_completed_timestamp_seconds). $1 is the
+# archive's created_at, $2 its size in bytes, $3 the path that took it
+# (compose, helm_cronjob or helm_pre_upgrade). The completion instant is the
+# database's clock at the write. It answers `recorded` when the row took it.
+# An argument of the wrong shape is written as NULL rather than interpolated.
+backup_record_sql() {
+  local started="NULL" bytes="NULL" source="${3:-}"
+  [[ "${1:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && started="'$1'::timestamptz"
+  [[ "${2:-}" =~ ^[0-9]+$ ]] && bytes="$2"
+  [[ "${source}" =~ ^(compose|helm_cronjob|helm_pre_upgrade)$ ]] || return 1
+  printf '%s\n' "UPDATE system_identity SET last_backup_completed_at = now(), last_backup_started_at = ${started}, last_backup_bytes = ${bytes}, last_backup_source = '${source}' WHERE id = 1 RETURNING 'recorded'"
+}
+
+# The psql flags the record write runs with. -q keeps the command tag
+# (`UPDATE 1`) off stdout, so stdout holds the RETURNING value alone.
+# shellcheck disable=SC2034  # read by backup.sh, which sources this file
+BACKUP_RECORD_PSQL_FLAGS=(-q -v ON_ERROR_STOP=1 -At -c)
+
+# Whether $1, the stdout of the record write, says the row took it. Only
+# stdout: a notice on stderr is not part of the answer.
+backup_record_written() {
+  [[ "${1:-}" == "recorded" ]]
 }
 
 # Whether $1 has the shape database_token_sql answers with.
@@ -2716,7 +2766,7 @@ verify_release_offline() {
   fi
   if ! command -v cosign >/dev/null 2>&1; then
     error "cosign is not installed, and the carried bundles are what it reads."
-    error "Install cosign 3.x: https://docs.sigstore.dev/system_config/installation/"
+    error "Install cosign 3.x: https://docs.sigstore.dev/cosign/system_config/installation/"
     return 1
   fi
 
@@ -3127,11 +3177,11 @@ verify_image() {
     UNVERIFIED_REASON="cosign not installed"
     if [[ "${AGLEDGER_REQUIRE_VERIFY:-false}" == "true" ]]; then
       error "cosign not installed and AGLEDGER_REQUIRE_VERIFY=true."
-      error "Install cosign 3.x: https://docs.sigstore.dev/system_config/installation/"
+      error "Install cosign 3.x: https://docs.sigstore.dev/cosign/system_config/installation/"
       return 1
     fi
     warn "cosign not installed, cannot cryptographically verify the image before running it."
-    warn "Install cosign 3.x to enable supply-chain verification: https://docs.sigstore.dev/system_config/installation/"
+    warn "Install cosign 3.x to enable supply-chain verification: https://docs.sigstore.dev/cosign/system_config/installation/"
     warn "Proceeding UNVERIFIED. Set AGLEDGER_REQUIRE_VERIFY=true to make this fatal."
     return 0
   fi
@@ -3183,7 +3233,7 @@ verify_chart() {
     # shellcheck disable=SC2034  # read by scripts that source this file
     UNVERIFIED_REASON="cosign not installed"
     warn "cosign not installed, cannot verify the chart signature before install."
-    warn "Install cosign 3.x: https://docs.sigstore.dev/system_config/installation/"
+    warn "Install cosign 3.x: https://docs.sigstore.dev/cosign/system_config/installation/"
     warn "Proceeding UNVERIFIED. Set AGLEDGER_REQUIRE_VERIFY=true to make this fatal."
     return 0
   fi
@@ -3551,7 +3601,7 @@ detect_db_mode() {
 # active. Recorded in .env by `install.sh --fips` so it survives the process
 # that set it: every script that brings containers up has to add the overlay,
 # or a later `upgrade.sh` recreates them without OPENSSL_CONF and the host
-# silently stops being FIPS. An ES256 key signs fine either way, so nothing
+# silently stops being FIPS. An ES384 key signs fine either way, so nothing
 # else would surface the loss.
 fips_overlay_enabled() {
   local value="${AGLEDGER_FIPS:-$(get_env_value AGLEDGER_FIPS "${COMPOSE_DIR}/.env")}"

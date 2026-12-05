@@ -38,7 +38,7 @@ subscriptions:
   # to see that report. Narrow it with recordTypes if yours is not.
   # compliance-ops
   - url: https://kyc-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created            # an onboarding/screening step opened
       - record.gate_complete      # an engine/principal verdict rendered (score band or human decision)
@@ -49,7 +49,7 @@ subscriptions:
   # Never the subject.
   # regulator-reports
   - url: https://regulator-intake.example.com/agledger
-    signingAlg: ed25519           # durable, offline-verifiable signed proof for the examiner
+    signingAlg: ml-dsa-87         # durable, offline-verifiable signed proof for the examiner
     eventTypes:
       - record.created
       - record.reference_added

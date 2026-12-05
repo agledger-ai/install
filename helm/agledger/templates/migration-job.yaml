@@ -20,8 +20,55 @@
       {{- end }}
       {{- end }}
       restartPolicy: Never
-      {{- if (include "agledger.bundledPostgres" .) }}
       initContainers:
+        # The signing key refusals, asked before migrate.js can commit anything.
+        # A key the api and worker would refuse at boot (an Ed25519 or ES256
+        # vault key, an ML-DSA-87 key under fips.enabled, an Ed25519 federation
+        # key) otherwise surfaces after the new release's migration has applied,
+        # when the previous release can no longer serve on the schema. A failed
+        # init container fails this Job before the migration runs, so on an
+        # external database the hook fails the release with the previous pods
+        # untouched. It needs no database, so it runs on bundled Postgres too.
+        #
+        # The env is the api's, not this Job's: it must read the keys from the
+        # sources the api and worker read them from, which is the top-level
+        # `extraEnv`/`extraEnvFrom` and the Secret named by `agledger.secretName`
+        # (the chart's own, or `secrets.existingSecret`). `migrate.extraEnv` is
+        # left out on purpose: it reaches this Job only, so a key set there
+        # would be checked here and never reach a pod that signs.
+        # `extraEnv` entries with a `valueFrom` are read during the hook phase,
+        # so what they name must exist before the release does; see values.yaml.
+        #
+        # Carries the permission prefix for the reason the migrate container
+        # does. preflight.js only reads.
+        - name: key-check
+          image: {{ include "agledger.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/nodejs/bin/node", {{ include "agledger.permissionArgs" . }}"dist/scripts/preflight.js", "--only=vault-key,federation-key"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "agledger.fullname" . }}
+            - secretRef:
+                name: {{ include "agledger.secretName" . }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.extraEnv }}
+          env:
+            {{- include "agledger.extraEnv" . | trim | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.api.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml (.Values.migrate.resources | default .Values.api.resources) | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- include "agledger.fipsVolumeMount" . | nindent 12 }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- if (include "agledger.bundledPostgres" .) }}
         - name: wait-for-db
           image: {{ .Values.postgres.bundled.image }}
           command: ['sh', '-c', 'until pg_isready -h {{ include "agledger.fullname" . }}-postgres -p 5432 -U agledger; do echo "Waiting for postgres..."; sleep 2; done']

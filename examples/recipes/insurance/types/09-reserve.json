@@ -2,7 +2,7 @@
   "type": "meridian-reserve-v1",
   "category": "reserve",
   "displayName": "Claim Reserve",
-  "description": "The insurer's evolving estimate of the ultimate cost of a claim (or one exposure of it), set early and adjusted over the claim's life. Notarize-only audit record. Premature reserve takedown or inflation is a known abuse, so each reserve change is recorded with its amount, type, and basis, attributed and tamper-evident. Reserve history is a chain of these records linked by supersedesRef; the latest non-superseded reserve is the current one. AGLedger records the reserve and its stated basis; it does not judge whether the reserve is actuarially correct.",
+  "description": "The insurer's evolving estimate of the ultimate cost of a claim (or one exposure of it), set early and adjusted over the claim's life. Notarize-only audit record. Premature reserve takedown or inflation is a known abuse, so each reserve change is recorded with its amount, type, and basis, attributed and tamper-evident. Reserve history is a chain of these records linked by supersedesRef, a criteria field the client follows to find the current reserve (the engine's superseded filters read only the top-level supersedesRecordId). AGLedger records the reserve and its stated basis; whether it is actuarially correct is for the carrier's own reserving review.",
   "recordSchema": {
     "type": "object",
     "additionalProperties": false,

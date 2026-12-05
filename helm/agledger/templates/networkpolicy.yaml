@@ -32,6 +32,23 @@
           protocol: TCP
 {{- end }}
 {{- end }}
+{{- /* Egress to the EKS Pod Identity agent for the api and worker pods, when
+       networkPolicy.allowEksPodIdentity is set: exactly the agent's two
+       addresses on port 80. The 443 rule keeps 169.254.0.0/16 out, and the
+       rest of link-local, instance metadata among it, stays out. */}}
+{{- define "agledger.eksPodIdentityEgress" -}}
+{{- if (.Values.networkPolicy).allowEksPodIdentity }}
+    # EKS Pod Identity agent (networkPolicy.allowEksPodIdentity)
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+        - ipBlock:
+            cidr: fd00:ec2::23/128
+      ports:
+        - port: 80
+          protocol: TCP
+{{- end }}
+{{- end }}
 {{- /* One `from` peer for the API's port 3000: a namespaceSelector AND a
        podSelector, both from the entry.
 
@@ -168,6 +185,7 @@ spec:
       ports:
         - port: 443
           protocol: TCP
+    {{- include "agledger.eksPodIdentityEgress" . }}
     {{- include "agledger.otlpEgress" . }}
     {{- with .Values.networkPolicy.extraEgress }}
     # networkPolicy.extraEgress
@@ -233,6 +251,7 @@ spec:
       ports:
         - port: 443
           protocol: TCP
+    {{- include "agledger.eksPodIdentityEgress" . }}
     {{- include "agledger.otlpEgress" . }}
     {{- with .Values.networkPolicy.extraEgress }}
     # networkPolicy.extraEgress

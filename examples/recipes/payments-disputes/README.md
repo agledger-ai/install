@@ -54,8 +54,8 @@ carries to any processor that exposes a dispute lifecycle.
 - **Conditional-required evidence by category** (enforced at structural validation, write-time). A
   `product_not_received` package must carry shipping proof or access logs; a `duplicate` package
   must carry the duplicate-charge documentation; a `fraudulent` package must carry IP / email /
-  billing. A package missing the category's required fields is rejected
-  (`structuralValidation: INVALID`) and the record does not advance: a human cannot authorize an
+  billing. A package missing the category's required fields is recorded
+  as an invalid completion (`structuralValidation: INVALID`) and the record does not advance: a human cannot authorize an
   incomplete package.
 - **Evidence-bytes binding.** The decision carries `evidencePackageHash` (the sha256 of the exact
   object you will submit to the processor); the completion echoes it. An auditor recomputes the hash
@@ -67,10 +67,10 @@ carries to any processor that exposes a dispute lifecycle.
 
 The things worth knowing before you adapt it.
 
-### Set expectations on what the notary does, and does not, do
+### Set expectations on what the ledger does, and does not, do
 
 AGLedger records **who** authorized **what** evidence **when**, tamper-evidently. It does **not**
-inspect or detect fabricated evidence; it is a notary, not a verifier. We confirmed this directly:
+inspect or detect fabricated evidence; judging the evidence stays with your analyst. We confirmed this directly:
 a fabricated evidence package is accepted and settled, but the chain seals it to the submitting
 analyst's identity and an auditor can prove it was not altered. Your control value is *attribution,
 human authorization, and tamper-evidence*, not fraud detection. Do not present it as catching bad
@@ -78,7 +78,7 @@ evidence.
 
 For anything an auditor relies on, read `GET /v1/records/{id}/audit-export` (or pass
 `?integrity=true`), not the plain `GET /v1/records/{id}` body. The plain read is a rewritable
-projection; the export offline-verifies (Ed25519 / COSE) against the public key from
+projection; the export offline-verifies (COSE_Sign1) against the public key from
 `GET /v1/verification-keys`, with no AGLedger code in the loop.
 
 ### Bind the exact bytes, and watch your shell

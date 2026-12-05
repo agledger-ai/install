@@ -25,7 +25,10 @@ Two acts are gated, one by the engine and one by a human:
 - **Pre-flight well-formedness (engine, auto).** Before the irreversible one-shot fires, the
   `vat-return-validation-gate-v1` engine rule settles FULFILLED only if the derived-box arithmetic
   is internally consistent (Box 3 = Box 1 + Box 2, Box 5 = |Box 3 - Box 4|, to 2dp) AND the
-  submitted `periodKey` matches the obligation retrieved from HMRC. This catches a malformed or
+  submitted `periodKey` matches the period key the orchestrator supplies on this record from the
+  obligation it retrieved. The gate does not read the obligation or return-preparation records, so
+  it proves internal consistency of what it was given; binding to those records is the orchestrator's,
+  through the refs it carries. This catches a malformed or
   mis-perioded return before it burns the single submission. It is a client-side structural guard,
   not HMRC's adjudication; HMRC independently enforces the same arithmetic and everything else on
   acceptance.
@@ -51,7 +54,7 @@ an expression rule; one is a principal-gate whose human verdict is held on-chain
 |---|------|-----------|---------|
 | 01 | `vat-obligation-retrieved-v1` | notarize-only | The open obligation as HMRC states it (`periodKey`, `dueDate`): the SoR's word on what is due and by when. The root the filing references. |
 | 02 | `vat-return-prepared-v1` | notarize-only | The computed nine boxes plus `sourceLedgerHash` (the MTD digital-journey link) and `basis`. The preparer's work product. |
-| 03 | `vat-return-validation-gate-v1` | **engine-gate (auto)** | Pre-flight well-formedness: derived-box arithmetic plus periodKey-vs-obligation correlation, via an `expression` field-mapping. FULFILLED means structurally safe to fire the irreversible POST, not a prediction that HMRC will accept. |
+| 03 | `vat-return-validation-gate-v1` | **engine-gate (auto)** | Pre-flight well-formedness: derived-box arithmetic plus a match of the supplied periodKey, via an `expression` field-mapping. FULFILLED means structurally safe to fire the irreversible POST, not a prediction that HMRC will accept. |
 | 04 | `vat-return-declaration-v1` | **principal-gate** | The hero human gate: the officer's `finalised: true` legal declaration before the irreversible submission. |
 | 05 | `vat-filing-receipt-v1` | notarize-only | The seam: `submittedReturnHash` binds the exact nine-box body; `formBundleNumber` plus `processingDate` (accepted) or `rejectionCode` (rejected) bind HMRC's verdict. |
 | 06 | `vat-penalty-observation-v1` | notarize-only | HMRC's out-of-band late-submission or penalty verdict from the penalties API: the SoR's timeliness word. |
@@ -74,8 +77,8 @@ receipt.
 ## Controls in this recipe
 
 - **Engine pre-flight gate** (`vat-return-validation-gate-v1`, `expression` rule). Arithmetic
-  consistency plus periodKey correlation, settled by the engine. This is derived-field consistency
-  plus a cross-record correlation, not a dodgeable self-attested boolean. It does not replace
+  consistency plus periodKey match against the key supplied on the record, settled by the engine. This is derived-field consistency
+  plus a match against supplied values (the gate does not read the obligation record), not a dodgeable self-attested boolean. It does not replace
   HMRC's adjudication.
 - **Human gate on the statutory declaration.** `vat-return-declaration-v1` declares
   `defaultGateMode: principal`; a responsible officer renders accept/reject via
@@ -96,7 +99,7 @@ The things worth knowing before you adapt it.
 
 ### The honesty boundary: what this does, and does not, do
 
-AGLedger is a notary, not a guard. Every obligation, prepared return, declaration, and receipt is
+AGLedger keeps the record; it does not stand guard. Every obligation, prepared return, declaration, and receipt is
 recorded, attributed to a signing identity, hash-chained, and offline-verifiable. AGLedger does
 **not** compute the tax, verify the figures against the business's reality, or adjudicate
 acceptance; HMRC is the sole authority on all three. The box figures are **self-attested**: an
@@ -113,7 +116,7 @@ from `GET /v1/verification-keys`.
 
 ### The pre-flight gate is a structural guard, not HMRC's verdict
 
-The engine arithmetic/periodKey gate exists so a malformed return is caught before the
+The engine arithmetic/periodKey gate (it checks the figures and key it is handed, not the obligation record) exists so a malformed return is caught before the
 irreversible one-shot fires. It is not an authority on acceptance: HMRC independently enforces the
 same arithmetic (`VAT_TOTAL_VALUE` / `VAT_NET_VALUE`) and everything else, and its verdict is what
 the recipe holds (in `vat-filing-receipt-v1`), never recomputes. Do not present the gate as

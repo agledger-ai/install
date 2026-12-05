@@ -57,7 +57,7 @@ spec:
       backoffLimit: {{ ((.Values.backup).cronJob).backoffLimit | default 2 }}
       ttlSecondsAfterFinished: 86400
       template:
-        {{- include "agledger.backupPodTemplate" (dict "root" . "component" "backup") | nindent 8 }}
+        {{- include "agledger.backupPodTemplate" (dict "root" . "component" "backup" "source" "helm_cronjob") | nindent 8 }}
 {{- end }}
 
 {{- /* Does a destination exist ALREADY, before this release's manifests are
@@ -96,5 +96,5 @@ spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 86400
   template:
-    {{- include "agledger.backupPodTemplate" (dict "root" . "component" "backup") | nindent 4 }}
+    {{- include "agledger.backupPodTemplate" (dict "root" . "component" "backup" "source" "helm_pre_upgrade") | nindent 4 }}
 {{- end }}

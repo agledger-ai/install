@@ -76,9 +76,22 @@ spec:
           # baseline migration's placeholder role password is still live, and
           # boot-config, the refusals config load makes over plain settings
           # (NODE_ENV, AGLEDGER_EXTERNAL_URL, database TLS, TRUST_PROXY and the
-          # parsed knobs), each of which would crash-loop the api and worker. The
-          # rest of preflight's report is about a running Server (migration
-          # state, connection headroom, the federation keys) and belongs to a
+          # parsed knobs), and issuer, an AGLEDGER_EXTERNAL_URL (config.externalUrl,
+          # or a changed ingress.hosts[0]) that is not the issuer the database
+          # recorded nor its announced successor, and instance-id, an
+          # AGLEDGER_INSTANCE_ID other than the one an operator first booted the
+          # database under, and vault-key and federation-key, a vault or
+          # federation signing key (or its PREVIOUS) the Server refuses at boot,
+          # each of which would crash-loop the api and worker, and key-history,
+          # a stored key history the trust walk cannot verify from the keys and
+          # pins this release holds on this host (FIPS mode turned on over more
+          # than one earlier key), on which the pods start healthy and certify
+          # no record. The two key checks
+          # also run in the migration Job's key-check init container, before the
+          # migration, so this report lists every refusal in one place. The rest
+          # of preflight's report is
+          # about a running Server (migration state, connection headroom, a
+          # federation key unset beside an active peer) and belongs to a
           # started stack, not to a gate that has to answer before one exists.
           #
           # role-passwords is safe to fail a release on because the migration
@@ -96,7 +109,7 @@ spec:
           # `--allow-fs-write` from a process not started with `--permission`.
           # Without the prefix the gate would fail at pre-execution and read as
           # a refused upgrade with no check named. preflight.js only reads.
-          command: ["/nodejs/bin/node", {{ include "agledger.permissionArgs" . }}"dist/scripts/preflight.js", "--only=boot-config,runtime-role,role-passwords,topology,pgboss"]
+          command: ["/nodejs/bin/node", {{ include "agledger.permissionArgs" . }}"dist/scripts/preflight.js", "--only=boot-config,runtime-role,role-passwords,topology,vault-key,key-history,federation-key,issuer,instance-id,pgboss"]
           # Deliberately the API's env, not the migration's: this pod has to
           # connect as the role the API will connect as, so it reads
           # DATABASE_URL from the same Secret and never the DATABASE_URL_MIGRATE

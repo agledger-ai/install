@@ -113,8 +113,8 @@ the editable example type every new org seeds by default.
 ## Lineage coherence is the client's job (and the tool that does it)
 
 The server resolves `supersedesRecordId` (a create naming a record outside your
-org is refused), but it does not judge whether the lineage makes sense for this
-recipe. All of the following land as ordinary 201s that verify clean offline:
+org is refused); whether the lineage makes sense for this recipe is the client's
+question. All of the following land as ordinary 201s that verify clean offline:
 
 - **A fork**: two sessions of the same agent resume concurrently, both read
   the same head, both write successors superseding it. Both land, and the head
@@ -252,11 +252,12 @@ both dialects:
   check walks all pages in tens of milliseconds against a local server.
   Sustained creation does meet the per-route cap on `POST /v1/records`
   (200/min by default, `RATE_LIMIT_POST_RECORDS`; the 429 carries
-  `retryAfterSeconds`). That is the one that binds: an authenticated agent key
-  shares the 1000/min admin bucket, and `RATE_LIMIT_AGENT` is the
-  unauthenticated IP-keyed one. Months-long work items with thousands of
+  `retryAfterSeconds`). That is the one that binds: on this route it replaces
+  the global per-key limit (1000/min by default, `RATE_LIMIT_ADMIN`) rather than
+  adding to it, and the head and lineage reads count against that global limit
+  separately. Months-long work items with thousands of
   checkpoints remain unexercised.
 - Succession attribution is byte-level verifiable: the actor key id and the
-  agent id ride as CWT claims in the COSE protected header, which the Ed25519
+  agent id ride as CWT claims in the COSE protected header, which the vault
   signature covers. Two checkpoints from two sessions of one agent differ in
   key id and agree on agent id.

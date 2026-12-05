@@ -45,16 +45,21 @@ groups:
             run POST /v1/admin/vault/scan to size the damage.
 
       - alert: AGLedgerAuditTrailDropped
-        # persistEvent / post-commit callback losses. The state change is
-        # durable and the record OF the state change is gone, so /v1/events and
-        # any SIEM fed from it are incomplete.
+        # persistEvent / post-commit callback losses, and system_audit_log rows
+        # a fire-and-forget writer could not insert. The state change (or the
+        # request) is done and the record OF it is gone, so /v1/events, the
+        # SIEM-polled system_audit_log and any SIEM fed from them are
+        # incomplete. The two system-audit counters overlap (an auth.* row that
+        # fails counts on both), which a `> 0` rule does not mind.
         expr: |
           (sum(increase(agledger_post_commit_callback_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_federation_outbound_event_persist_dropped_total[15m])) or vector(0))
           + (sum(increase(agledger_cascading_gate_persist_event_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_phase2_enqueue_persist_event_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_federation_forensic_audit_dropped_total[15m])) or vector(0))
-          + (sum(increase(agledger_support_bundle_audit_failures_total[15m])) or vector(0)) > 0
+          + (sum(increase(agledger_support_bundle_audit_failures_total[15m])) or vector(0))
+          + (sum(increase(agledger_system_audit_write_failures_total[15m])) or vector(0))
+          + (sum(increase(agledger_auth_audit_persist_failures_total[15m])) or vector(0)) > 0
         for: 0m
         labels:
           severity: critical
@@ -62,16 +67,19 @@ groups:
           runbook_url: "https://github.com/AGLedger-ai/install/blob/main/monitoring/runbooks.md#agledgeraudittraildropped"
           summary: "Audit-trail writes are being dropped"
           description: >-
-            A state change committed and the event recording it did not. /v1/events and
-            anything polling it (SIEM) are missing rows for this window.
+            A state change committed and the event recording it did not, or a
+            system_audit_log row was not written. /v1/events, system_audit_log and
+            anything polling them (SIEM) are missing rows for this window.
 
       - alert: AGLedgerWorkEnqueueDropped
         # A job that never got queued is work that will never happen. Cascade
         # cancel is the sharpest: a child keeps executing after its parent
-        # terminalized.
+        # terminalized. A dead letter the DLQ bridge could not write is the same
+        # loss one hop later: no row is left to retry from.
         expr: |
           (sum(increase(agledger_cascade_cancel_enqueue_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_webhook_enqueue_failures_total[15m])) or vector(0))
+          + (sum(increase(agledger_webhook_dlq_write_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_cascading_gate_enqueue_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_phase2_enqueue_failures_total[15m])) or vector(0))
           + (sum(increase(agledger_federation_outbound_enqueue_failed_total[15m])) or vector(0))
@@ -690,6 +698,24 @@ groups:
             intervals ago, so retries are failing. Its entries have no evidence outside the
             database until one lands.
 
+      - alert: AGLedgerScittAnchorsStalled
+        # An org's SCITT log whose newest signed tree head has failed to anchor
+        # or settle in SCITT_ANCHOR_STALL_AFTER_FAILURES runs in a row: the store refused
+        # it, or the log disagrees with an anchor already in the bucket and a
+        # fork is on record. Every process reads the same table, so `max` is
+        # the install. 0 while anchoring is off.
+        expr: max(agledger_scitt_anchor_stalled_logs) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: "https://github.com/AGLedger-ai/install/blob/main/monitoring/runbooks.md#agledgerscittanchorsstalled"
+          summary: "SCITT tree heads are not being anchored"
+          description: >-
+            One or more orgs' SCITT logs have failed to anchor a signed tree head in several
+            checkpoint runs in a row. Their newest heads have no evidence outside the database
+            until a run settles one.
+
       - alert: AGLedgerCheckpointSkippedBrokenChain
         expr: increase(agledger_vault_checkpoint_skipped_broken_total[1h]) > 0
         for: 0m
@@ -1007,9 +1033,9 @@ groups:
         # AGLedgerFederationDeadLettered fires once, when a leg exhausts its
         # retries; the recovery sweep then re-enqueues it until a day after it
         # first failed and stops. Past that the leg waits for a manual recover
-        # and pg-boss deletes it 14 days after it dead-lettered, so this
-        # reads the standing count rather than an event. Every API replica
-        # reads the same table, so `max` is the install.
+        # or a re-send, and the DLQ sweep gives it up 13 days after it
+        # dead-lettered, so this reads the standing count rather than an
+        # event. Every API replica reads the same table, so `max` is the install.
         expr: max(agledger_federation_dlq_jobs{sweep="given_up"}) > 0
         for: 5m
         labels:
@@ -1020,8 +1046,10 @@ groups:
           description: >-
             {{ $value | printf "%.0f" }} dead-lettered federation leg(s) first failed over a
             day ago, so the recovery sweep no longer retries them. Each waits for
-            POST /federation/v1/admin/dlq/recover, and is lost to its peer when pg-boss
-            deletes it.
+            POST /federation/v1/admin/dlq/recover or a re-send
+            (POST /federation/v1/admin/peers/{peerHubId}/resend); the DLQ sweep gives it up 13
+            days after it dead-lettered, with a FEDERATION_DELIVERY_FAILED entry on the
+            record's chain, and a re-send still reaches the record after that.
 
       - alert: AGLedgerFederationSchemaDigestMismatch
         expr: increase(agledger_federation_schema_digest_mismatch_total[1h]) > 0
@@ -1045,15 +1073,16 @@ groups:
     rules:
       - alert: AGLedgerWebhooksDeadLettered
         # A dead-lettered delivery stays in webhook_delivery_dlq until an
-        # operator retries or discards it; nothing drains it. `paused` and
-        # `subscription_inactive` are left out: a pause is the operator's
+        # operator retries or discards it; nothing drains it. `paused`,
+        # `owner_deactivated` and `subscription_inactive` are left out: a
+        # pause and an account deactivation are the operator's
         # choice, and a subscription goes inactive by delete, provisioning
         # prune, or the engine after the `gone` or `circuit_open` dead letters
         # this rule has already fired on. The standing backlog is
         # agledger_webhook_dlq_entries, the count system-health degrades on.
         expr: |
           sum by (reason) (
-            increase(agledger_webhooks_dead_lettered_total{reason!~"paused|subscription_inactive"}[1h])
+            increase(agledger_webhooks_dead_lettered_total{reason!~"paused|owner_deactivated|subscription_inactive"}[1h])
           ) > 0
         for: 0m
         labels:
@@ -1220,6 +1249,75 @@ groups:
             for restarts, failovers and OOM kills, and the network path if the database is
             external. Open transactions are lost each time.
 
+      - alert: AGLedgerDatabaseSizeHigh
+        # The chain, records, events, webhook deliveries and system audit log
+        # are kept forever, so the database only grows. The Server cannot read
+        # the size of the volume or the storage allocation it lives on, so the
+        # line is the operator's: DATABASE_SIZE_ALERT_GB, published as
+        # agledger_database_size_alert_threshold_bytes. Unset, that gauge is 0
+        # and this rule never fires. `max` because the worker publishes both
+        # gauges at 0 and only the API reads the size.
+        expr: |
+          max(agledger_database_size_bytes)
+            > on() max(agledger_database_size_alert_threshold_bytes)
+          and on() max(agledger_database_size_alert_threshold_bytes) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: "https://github.com/AGLedger-ai/install/blob/main/monitoring/runbooks.md#agledgerdatabasesizehigh"
+          summary: "The database is past the size set in DATABASE_SIZE_ALERT_GB"
+          description: >-
+            The database is {{ $value | humanize }}B, past the DATABASE_SIZE_ALERT_GB line.
+            Nothing the Server writes is ever deleted, so it keeps growing: grow the volume
+            or storage allocation before it fills, then raise the line.
+
+      - alert: AGLedgerBackupStale
+        # The last backup deploy/scripts/backup.sh or the chart's backup Jobs
+        # recorded is older than BACKUP_MAX_AGE_HOURS, on the bundled
+        # PostgreSQL, which keeps no point-in-time recovery. The threshold
+        # gauge is 0 on an external database, whose provider keeps its
+        # backups, and with BACKUP_MAX_AGE_HOURS=0, and the rule stays quiet.
+        # The age is taken from Prometheus's clock against the recorded
+        # instant, so a scheduled backup that stopped succeeding fires here
+        # with nothing else changing. `max` because the worker publishes every
+        # gauge at 0 and only the API reads the record.
+        expr: |
+          (time() - max(agledger_backup_last_completed_timestamp_seconds))
+            > on() max(agledger_backup_max_age_seconds)
+          and on() max(agledger_backup_max_age_seconds) > 0
+          and on() max(agledger_backup_last_completed_timestamp_seconds) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: "https://github.com/AGLedger-ai/install/blob/main/monitoring/runbooks.md#agledgerbackupstale"
+          summary: "The last recorded backup is older than BACKUP_MAX_AGE_HOURS"
+          description: >-
+            The last backup of the bundled PostgreSQL completed {{ $value | humanizeDuration }} ago.
+            Check the last backup run's output, then take one: ./scripts/backup.sh on Compose,
+            the backup CronJob (backup.cronJob.enabled) on the chart.
+
+      - alert: AGLedgerBackupNeverTaken
+        # No backup is recorded, on the bundled PostgreSQL, BACKUP_MAX_AGE_HOURS
+        # after the database could first take one (its install, or the upgrade
+        # onto the release that records backups). The Server decides it
+        # (agledger_backup_overdue), because that instant is not a metric;
+        # inside the grace the gauge reads 0.
+        expr: |
+          max(agledger_backup_overdue) == 1
+          and on() max(agledger_backup_last_completed_timestamp_seconds) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: "https://github.com/AGLedger-ai/install/blob/main/monitoring/runbooks.md#agledgerbackupnevertaken"
+          summary: "No backup of the bundled PostgreSQL is recorded"
+          description: >-
+            This Server runs on the bundled PostgreSQL and no backup of it is recorded.
+            Take one: ./scripts/backup.sh on Compose (and schedule it), or
+            backup.cronJob.enabled with a destination on the chart.
+
       - alert: AGLedgerQueueBacklogGrowing
         # max, not sum, for the same reason as AGLedgerApiKeyExpiringTomorrow
         # below. Only the API process publishes this gauge, and every API
@@ -1262,6 +1360,24 @@ groups:
             {{ $value | printf "%.0f" }} handler overruns in 15m. pg-boss failed each batch and
             held the worker until the handler returned. Every handler carries a deadline inside
             its expiry, so this is a handler ignoring its signal, not load.
+
+      - alert: AGLedgerWorkerJobClaimLapsed
+        # A worker settled a job whose claim had already lapsed: the job ran
+        # past its queue's expireInSeconds, or its heartbeat was missed, and
+        # pg-boss handed it to another attempt while this one was still
+        # running. The settle changes nothing, so no state is corrupted, but the
+        # job's work ran twice, once per attempt.
+        expr: sum by (queue, step) (increase(agledger_worker_job_settle_lapsed_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          runbook_url: "https://github.com/AGLedger-ai/install/blob/main/monitoring/runbooks.md#agledgerworkerjobclaimlapsed"
+          summary: "Worker jobs on {{ $labels.queue }} outran their claim"
+          description: >-
+            {{ $value | printf "%.0f" }} {{ $labels.step }} settle(s) on {{ $labels.queue }} in the
+            last hour found the job already retried. Each job ran past its queue expiry or
+            missed its heartbeat, so its work ran on more than one attempt.
 
       - alert: AGLedgerWorkerJobsFailing
         expr: |

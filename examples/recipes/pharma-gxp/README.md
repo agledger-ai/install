@@ -11,8 +11,9 @@ with what meaning, and verify all of it offline against published keys:
    record is written, and the ledger can show it.
 2. **Batch record release.** An automation (an LLM-driven agent, if you choose) proposes a
    batch; a named QA person opens the release from the product's control plan; a
-   deterministic checker runs the required checks against the systems; the release cannot be
-   completed before the check settles or after it fails; QA approves with a Part 11
+   deterministic checker runs the required checks against the systems; the engine refuses the
+   release completion while a check child is open or after one failed (it does not require a
+   check child to exist); QA approves with a Part 11
    signature meaning; the writer creates the batch record from the approved payload and
    notarizes the system of record's receipt with the same hash.
 
@@ -32,8 +33,8 @@ unit's review. MHRA's inspectorate wrote on 29 June 2026
 (https://mhrainspectorate.blog.gov.uk/2026/06/29/use-of-ai-for-gxp-inspection-responses-setting-standards-without-stifling-innovation/)
 that AI-assisted submissions must be signed off by someone with authority and accountability. So the LLM in this recipe only
 proposes. The critical steps are a deterministic check whose reads are hash-bound to the
-systems, and a human signature with a meaning, and the engine orders them: no release
-completion until the check settled, none after it failed.
+systems, and a human signature with a meaning, and the engine orders them
+by denial: no release completion while a check child is open, none after one failed.
 
 **Built against Odoo 18.0 Community with the OCA `manufacture` quality modules** as the
 manufacturing, inventory and quality system of record (`sor/`), on an AGLedger 3.0.0 Compose
@@ -213,8 +214,8 @@ how the cross-record check tells them apart. The alternative is key custody unde
 ### What the ledger evidences, and what stays with your systems
 
 The ledger records who proposed, who checked, what the systems answered, who signed and with
-what meaning. It does not judge the complaint, the batch or the inspection results: the
-checker reads what the quality system says, and a wrong control plan passes a wrong check.
+what meaning. The complaint, the batch and the inspection results are judged by your quality
+system and your people: the checker reads what the quality system says, and a wrong control plan passes a wrong check.
 The proposal is notarized as the proposer's claim; the checker and QA decide. `checkerKind`
 is a structural claim, and the validation package is where a site shows what the checker is.
 The read-only guarantee is on the ledger side: the reads are gated and the stamps are bound,

@@ -20,7 +20,7 @@ webhooks:
 
   # Verifiable HMAC webhook: supply the shared secret so the receiver can verify
   # deliveries (X-AGLedger-Signature: t=...,v1=...). Without a secret the Server
-  # generates a random one that is never surfaced; fine for ed25519, useless for
+  # generates a random one that is never surfaced; fine for an asymmetric subscription, useless for
   # HMAC. Supplying a secret also pins the scheme to hmac.
   - ownerName: Default
     ownerType: org
@@ -36,7 +36,7 @@ webhooks:
     secret: replace-me-with-your-receivers-shared-secret
 
   # Settlement webhook → external payment/ERP system. Listing a settlement event
-  # on a Server that has a VAULT_SIGNING_KEY defaults to ed25519 (RFC 9421): the
+  # on a Server that has a VAULT_SIGNING_KEY defaults to the vault key's RFC 9421 algorithm (ml-dsa-87 by default): the
   # receiver verifies against /v1/verification-keys with no shared secret
   # (non-repudiation, same key that signs the chain). Pin it explicitly here.
   # `recordTypes` narrows record-scoped events to the listed contract types
@@ -45,7 +45,7 @@ webhooks:
   - ownerName: Default
     ownerType: org
     url: https://erp.acme-corp.example.com/agledger/settlement
-    signingAlg: ed25519
+    signingAlg: ml-dsa-87
     eventTypes:
       - signal.emitted
       - signal.received

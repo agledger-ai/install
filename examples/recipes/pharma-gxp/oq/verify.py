@@ -2,7 +2,7 @@
 """Verify every audit export in the bundle offline with the published verifier, against the
 keys saved from GET /v1/verification-keys, and confirm it reports an altered export.
 
-The verifier is `agledger-verify` (the `@agledger/verify` package, 2.1.0 or later). Name
+The verifier is `agledger-verify` (the `@agledger/verify` package, 3.0.0 or later). Name
 another command in AGLEDGER_VERIFY, with any arguments it should always get: to pin the
 vault key digest the installer printed, for example,
 

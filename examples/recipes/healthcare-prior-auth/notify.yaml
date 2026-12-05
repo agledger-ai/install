@@ -18,7 +18,7 @@ subscriptions:
   # Determination channel: every contested-decision moment (the channel that matters).
   # pa-determinations
   - url: https://pa-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created               # a determination/appeal opened for human review
       - record.completion_submitted  # clinical reviewer's recommendation submitted

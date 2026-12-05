@@ -8,7 +8,7 @@ set -euo pipefail
 # you can reinstall without regenerating secrets; pass --purge to remove it.
 #
 # --purge does NOT delete .env outright: .env holds VAULT_SIGNING_KEY, the
-# Ed25519 key every record signature chains to, so purge writes a timestamped
+# key every record signature chains to, so purge writes a timestamped
 # backup of .env before removing it. Destroying that key is a non-recoverable
 # event (past signed records can no longer be verified against a live key, and
 # the chain cannot be extended under the same identity), so recovery stays one
@@ -62,7 +62,7 @@ if [[ "$NON_INTERACTIVE" != "true" ]]; then
   if [[ "$PURGE" == "true" ]]; then
     echo "--purge: ${ENV_FILE} will be removed (a timestamped backup is saved first)."
     echo ""
-    echo "WARNING: ${ENV_FILE} holds VAULT_SIGNING_KEY, the Ed25519 key every record"
+    echo "WARNING: ${ENV_FILE} holds VAULT_SIGNING_KEY, the key every record"
     echo "signature chains to. Without it you cannot verify existing signed records"
     echo "against a live key or extend the chain under the same identity. The backup"
     echo "still contains that key: store it securely, or shred it if you intend to"

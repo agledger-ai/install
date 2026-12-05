@@ -69,7 +69,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(increase(agledger_api_key_last_used_update_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_auth_audit_persist_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cache_invalidation_drops_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascade_cancel_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascade_rollup_retry_exhausted_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascading_gate_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascading_gate_persist_event_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_audit_vault_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_forensic_audit_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_outbound_enqueue_failed_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_outbound_event_persist_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_outbound_publish_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_record_state_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_gate_abandon_entry_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_gate_dlq_advisory_pass_lost_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_inline_phase2_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_llms_txt_customization_load_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_admin_org_binding_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_phase2_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_phase2_enqueue_persist_event_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_post_commit_callback_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_provisioning_reload_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_schema_warmcache_refresh_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_siem_mapper_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_siem_poll_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_support_bundle_audit_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_webhook_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_agent_auto_provision_cap_refused_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_nonce_replays_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_maintenance_sweep_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_admin_jti_replays_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_admin_subject_refusals_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_cert_exchange_refusals_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_delegation_refusals_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_trusted_issuer_jwks_fetch_record_failures_total{job=~\"$job\"}[24h])) or vector(0))",
+          "expr": "(sum(increase(agledger_api_key_last_used_update_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_auth_audit_persist_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cache_invalidation_drops_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascade_cancel_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascade_rollup_retry_exhausted_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascading_gate_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_cascading_gate_persist_event_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_audit_vault_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_forensic_audit_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_outbound_enqueue_failed_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_outbound_event_persist_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_outbound_publish_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_record_state_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_gate_abandon_entry_dropped_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_gate_dlq_advisory_pass_lost_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_inline_phase2_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_llms_txt_customization_load_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_admin_org_binding_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_phase2_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_phase2_enqueue_persist_event_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_post_commit_callback_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_provisioning_reload_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_schema_warmcache_refresh_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_siem_mapper_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_siem_poll_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_support_bundle_audit_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_webhook_enqueue_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_webhook_dlq_write_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_agent_auto_provision_cap_refused_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_federation_nonce_replays_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_maintenance_sweep_failures_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_admin_jti_replays_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_admin_subject_refusals_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_cert_exchange_refusals_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_oidc_delegation_refusals_total{job=~\"$job\"}[24h])) or vector(0)) + (sum(increase(agledger_trusted_issuer_jwks_fetch_record_failures_total{job=~\"$job\"}[24h])) or vector(0))",
           "legendFormat": "drops in last 24h",
           "refId": "A"
         }
@@ -223,6 +223,70 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
+      "description": "Exhausted deliveries whose webhook_delivery_dlq row the DLQ bridge could not write on any of its attempts. No row is left to retry from; recover the event by replaying GET /v1/events.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.001
+              }
+            ]
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "id": 164,
+      "options": {
+        "legend": {
+          "calcs": [
+            "max",
+            "mean"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(agledger_webhook_dlq_write_failures_total{job=~\"$job\"}[5m]))",
+          "legendFormat": "lost",
+          "refId": "A"
+        }
+      ],
+      "title": "Webhook dead letters lost (drops/sec): agledger_webhook_dlq_write_failures_total",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
       "description": "Cascading-verification enqueue failures. The recovery sweep is the safety net for stuck records, but this counter measures dispatch-time drops: the rate at which we lean on the sweep to catch up.",
       "fieldConfig": {
         "defaults": {
@@ -250,7 +314,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 13
+        "y": 21
       },
       "id": 103,
       "options": {
@@ -313,7 +377,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 13
+        "y": 21
       },
       "id": 104,
       "options": {
@@ -376,7 +440,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 21
+        "y": 29
       },
       "id": 105,
       "options": {
@@ -439,7 +503,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 21
+        "y": 29
       },
       "id": 106,
       "options": {
@@ -503,7 +567,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 29
+        "y": 37
       },
       "id": 107,
       "options": {
@@ -567,7 +631,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 29
+        "y": 37
       },
       "id": 131,
       "options": {
@@ -631,7 +695,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 37
+        "y": 45
       },
       "id": 132,
       "options": {
@@ -669,7 +733,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 45
+        "y": 53
       },
       "id": 108,
       "panels": [],
@@ -708,7 +772,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 46
+        "y": 54
       },
       "id": 109,
       "options": {
@@ -771,7 +835,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 46
+        "y": 54
       },
       "id": 135,
       "options": {
@@ -835,7 +899,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 54
+        "y": 62
       },
       "id": 111,
       "options": {
@@ -899,7 +963,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 54
+        "y": 62
       },
       "id": 112,
       "options": {
@@ -963,7 +1027,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 62
+        "y": 70
       },
       "id": 113,
       "options": {
@@ -1027,7 +1091,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 62
+        "y": 70
       },
       "id": 114,
       "options": {
@@ -1065,7 +1129,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 70
+        "y": 78
       },
       "id": 115,
       "panels": [],
@@ -1104,7 +1168,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 71
+        "y": 79
       },
       "id": 116,
       "options": {
@@ -1168,7 +1232,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 71
+        "y": 79
       },
       "id": 117,
       "options": {
@@ -1232,7 +1296,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 79
+        "y": 87
       },
       "id": 118,
       "options": {
@@ -1296,7 +1360,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 79
+        "y": 87
       },
       "id": 119,
       "options": {
@@ -1334,7 +1398,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 87
+        "y": 95
       },
       "id": 120,
       "panels": [],
@@ -1373,7 +1437,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 96
       },
       "id": 121,
       "options": {
@@ -1436,7 +1500,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 88
+        "y": 96
       },
       "id": 124,
       "options": {
@@ -1500,7 +1564,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 96
+        "y": 104
       },
       "id": 133,
       "options": {
@@ -1538,7 +1602,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 104
+        "y": 112
       },
       "id": 125,
       "panels": [],
@@ -1577,7 +1641,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 105
+        "y": 113
       },
       "id": 126,
       "options": {
@@ -1641,7 +1705,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 105
+        "y": 113
       },
       "id": 127,
       "options": {
@@ -1705,7 +1769,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 113
+        "y": 121
       },
       "id": 128,
       "options": {
@@ -1769,7 +1833,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 113
+        "y": 121
       },
       "id": 129,
       "options": {
@@ -1833,7 +1897,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 121
+        "y": 129
       },
       "id": 130,
       "options": {
@@ -1897,7 +1961,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 130
+        "y": 138
       },
       "id": 134,
       "options": {
@@ -1935,7 +1999,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 129
+        "y": 137
       },
       "id": 150,
       "panels": [],
@@ -1974,7 +2038,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 130
+        "y": 138
       },
       "id": 151,
       "options": {
@@ -2038,7 +2102,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 138
+        "y": 146
       },
       "id": 152,
       "options": {
@@ -2102,7 +2166,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 138
+        "y": 146
       },
       "id": 153,
       "options": {
@@ -2166,7 +2230,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 146
+        "y": 154
       },
       "id": 154,
       "options": {
@@ -2230,7 +2294,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 146
+        "y": 154
       },
       "id": 155,
       "options": {
@@ -2294,7 +2358,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 154
+        "y": 162
       },
       "id": 156,
       "options": {
@@ -2358,7 +2422,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 154
+        "y": 162
       },
       "id": 157,
       "options": {
@@ -2396,7 +2460,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 162
+        "y": 170
       },
       "id": 160,
       "panels": [],
@@ -2435,7 +2499,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 163
+        "y": 171
       },
       "id": 161,
       "options": {
@@ -2499,7 +2563,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 163
+        "y": 171
       },
       "id": 162,
       "options": {
@@ -2563,7 +2627,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 171
+        "y": 179
       },
       "id": 163,
       "options": {

@@ -284,14 +284,14 @@ if [ "$NEED_COSIGN" = 1 ]; then
   # verify its own bootstrap; the pinned digest is what closes that circle. To
   # raise the version, take COSIGN_VERSION and both digests from that release's
   # cosign_checksums.txt and change all three together.
-  COSIGN_VERSION=v3.1.4
+  COSIGN_VERSION=v3.1.6
   case "$(uname -m)" in
     x86_64|amd64)
       COSARCH=amd64
-      COSSHA=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
+      COSSHA=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6 ;;
     aarch64|arm64)
       COSARCH=arm64
-      COSSHA=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+      COSSHA=bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334 ;;
     *) echo "WARN: no cosign build for $(uname -m); image verification will be skipped" >&2; COSARCH="" ;;
   esac
   if [ -n "$COSARCH" ]; then

@@ -40,9 +40,15 @@ Health check:
   curl {{ $apiBase }}/health
 
 Chain issuer: {{ include "agledger.externalUrl" . }}
-  Signed into every record, receipt and certificate as `iss`. Rows already
-  written keep it, so changing config.externalUrl later splits the chain into
-  two issuers instead of correcting it.
+  Signed into every record, receipt and certificate as `iss`, and recorded in
+  the database on the first boot. A pod configured with any other value
+  (config.externalUrl, or ingress.hosts[0] while config.externalUrl is unset)
+  refuses to start and logs both values. To change it, call
+  POST /v1/admin/issuer/change while the release still runs under this one,
+  then upgrade with the new value and issuerChange.confirmedUrl set to it:
+  an upgrade that changes it without that is refused at render. Setting it
+  back to the value the database records (after a restore or a refused
+  upgrade) takes the same flag, with no announcement.
 
 {{- if (include "agledger.bundledPostgres" .) }}
 Database:   Bundled PostgreSQL
@@ -116,6 +122,25 @@ Provisioning:
   {{- end }}
   Reload:      curl -X POST -H "Authorization: Bearer <platform-key>" {{ $apiBase }}/v1/admin/provisioning/reload
   Or:          kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "agledger.fullname" . }}-api -- sh -c 'kill -HUP 1'
+  Provisioning content set in values rolls the api pods on helm upgrade,
+  and they reconcile it at boot.
+  {{- $existing := list }}
+  {{- range $k, $v := ((.Values.provisioning).existingConfigMaps | default dict) }}{{ if $v }}{{ $existing = append $existing $v }}{{ end }}{{ end }}
+  {{- if $existing }}
+  existingConfigMaps ({{ join ", " $existing }}) are yours: the chart does not
+  hash them, so an edit rolls nothing. The mounted files refresh on the
+  kubelet's sync period (about a minute by default); after that, call the
+  reload above, or the running pods keep what they last reconciled.
+  {{- end }}
+{{- end }}
+
+{{- $pdbWarnings := list -}}
+{{- with (include "agledger.pdbWarning" (list "pdb" .Values.pdb (include "agledger.replicaFloor" (list . "api")) (ternary "hpa.minReplicas" "api.replicaCount" ((.Values.hpa).enabled | default false)))) }}{{ $pdbWarnings = append $pdbWarnings . }}{{ end -}}
+{{- with (include "agledger.pdbWarning" (list "worker.pdb" (.Values.worker).pdb (include "agledger.replicaFloor" (list . "worker")) (ternary "worker.autoscaling.minReplicas" "worker.replicaCount" (((.Values.worker).autoscaling).enabled | default false)))) }}{{ $pdbWarnings = append $pdbWarnings . }}{{ end -}}
+{{- range $pdbWarnings }}
+
+WARNING: PodDisruptionBudget
+  {{ . | wrap 76 | replace "\n" "\n  " }}
 {{- end }}
 
 {{- if ((.Values.backup).preUpgrade).enabled }}

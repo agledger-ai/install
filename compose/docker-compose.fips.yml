@@ -8,12 +8,12 @@
 #
 #   ./scripts/install.sh --fips
 #
-# which implies ES256 signing and records AGLEDGER_FIPS=true in .env. Every
+# which implies ES384 signing and records AGLEDGER_FIPS=true in .env. Every
 # script that brings containers up reads that flag and adds this overlay, so an
 # upgrade cannot silently drop it. Hand-editing COMPOSE_FILE does NOT survive:
 # install.sh reconciles that key, and the scripts pass their own explicit -f
 # list. A stack recreated without this overlay is no longer FIPS, and nothing
-# would report the loss, because an ES256 key signs either way.
+# would report the loss, because an ES384 key signs either way.
 #
 # One thing CAN override it: a docker-compose.override.yml, which the scripts
 # apply after this file, the way Compose applies a discovered override. That is
@@ -25,12 +25,13 @@
 #   docker compose -f docker-compose.yml -f docker-compose.postgres.yml \
 #                  -f docker-compose.prod.yml -f docker-compose.fips.yml up -d --wait
 #
-# The provider cannot compute Ed25519, so this overlay ONLY works on a Server
-# configured for ES256.
+# The provider computes neither ML-DSA nor Ed25519, so this overlay ONLY works
+# on a Server configured for ES384.
 #
-# A stock Ed25519 install will fail to sign under it. Federation is not
-# available in this configuration (its transport signs with Ed25519), and the
-# Server refuses to boot if federation keys are set alongside ES256.
+# A stock ML-DSA-87 install will fail to sign under it. A federation signing
+# key has to be ES384 too (generate-federation-keys.sh makes one on this
+# host), and so does the federation key of every Server this one peers with:
+# the provider verifies nothing else.
 #
 # See the FIPS section of README.md for what the configuration gives up and
 # for the offline-verifier floor your chain consumers need.

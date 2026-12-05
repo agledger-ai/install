@@ -15,13 +15,14 @@ subscriptions:
   # chargeback lifecycle, from filing through the authorized terminal action.
   # disputes-ops
   - url: https://dispute-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created               # a dispute filed, or a decision opened
       - record.completion_submitted  # the analyst assembled an evidence package
       - record.gate_complete         # the lead rendered accept/reject on a decision
       - record.fulfilled             # contest-with-evidence or concede authorized
-      - record.failed                # an incomplete package or rejected decision
+      - record.completion_invalid    # an evidence package that failed its completion schema
+      - record.failed                # a rejected decision (an incomplete package is record.completion_invalid)
       - signal.emitted               # terminal disposition signal fired
   # Fraud / high-value channel: route the consequential decisions to the queue a
   # human lead works. Filter receiver-side on type and amount: send fraudulent or

@@ -11,8 +11,8 @@
 #
 # which prints 1 when the provider is active.
 #
-# With it active, Ed25519 is unavailable (this provider carries no EdDSA), so
-# the Server must be configured for ES256. See the FIPS section of README.md.
+# With it active, ML-DSA and Ed25519 are unavailable (this provider carries
+# neither), so the Server must be configured for ES384. See the FIPS section of README.md.
 ##############################################################################
 
 config_diagnostics = 1

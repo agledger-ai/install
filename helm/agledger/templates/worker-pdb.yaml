@@ -1,4 +1,6 @@
-{{- if ((.Values.worker).pdb).enabled }}
+{{- include "agledger.validateValues" . -}}
+{{- /* Rendered only when the worker runs more than one pod: see agledger.pdbRenders. */}}
+{{- if include "agledger.pdbRenders" (list ((.Values.worker).pdb) (include "agledger.replicaFloor" (list . "worker"))) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

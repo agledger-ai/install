@@ -187,7 +187,7 @@ terminates TLS for the API.
 
 ## Alerting rules
 
-`monitoring/alerts/agledger.rules.yml` ships 58 rules in seven groups: silent drops, chain integrity,
+`monitoring/alerts/agledger.rules.yml` ships 63 rules in seven groups: silent drops, chain integrity,
 partition maintenance, federation delivery, stuck work, availability/saturation, and target
 liveness.
 

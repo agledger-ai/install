@@ -14,11 +14,11 @@ subscriptions:
   # The claims operations channel: every business-meaningful settlement moment.
   # claims-ops
   - url: https://claims-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created            # a claim step opened
       - record.gate_complete      # an engine/principal verdict rendered (band check or human settlement)
-      - record.fulfilled          # within-authority settlement settled
+      - record.fulfilled          # band check or an accepted settlement decision settled (the notarize-only settlement-outcome that ends the within-authority path arrives as record.created)
       - record.failed             # over-authority band check FAILED -> escalate to human
       - signal.emitted            # terminal Settlement Signal fired
   # SIU / fraud channel: route flag-and-refer events to the investigations queue.

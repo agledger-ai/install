@@ -113,16 +113,16 @@ key.txt)`) still works with its trailing newline. A value with whitespace in the
 middle is refused at load time: it would hash and store fine and could then
 never be presented in a bearer header.
 
-**Provisioning never rotates key material in place, and never re-anchors a
-stored hash under a new `API_KEY_SECRET`.** Changing the referenced value is
-reported as a reconcile error rather than applied silently. So is a hash that no
-longer matches because `API_KEY_SECRET` rotated past `API_KEY_SECRET_PREVIOUS`,
-which is the same situation from the row's point of view: the stored hash is
-dead to the auth hook too, whether or not you changed anything. A GitOps install
-therefore has to disable and reload on each `API_KEY_SECRET` rotation, the same
-as for a value change. Either way: disable the existing key
-(`PATCH /v1/admin/api-keys/{keyId}` with `isActive: false`) and reload, or
-declare new material under a new label.
+**Provisioning never rotates key material in place.** Changing the referenced
+value is reported as a reconcile error rather than applied silently. Across an
+`API_KEY_SECRET` rotation, a supplied key whose stored hash is still the
+`API_KEY_SECRET_PREVIOUS` one is rewritten under the new `API_KEY_SECRET` on the
+next reload, so it no longer depends on the previous secret. A hash that matches
+neither secret, because `API_KEY_SECRET` rotated past `API_KEY_SECRET_PREVIOUS`,
+is reported as a reconcile error: from the row's point of view that is the same
+situation as a changed value, and the stored hash is dead to the auth hook too.
+Either way: disable the existing key (`PATCH /v1/admin/api-keys/{keyId}` with
+`isActive: false`) and reload, or declare new material under a new label.
 
 **Let the Server mint one.** Omit `apiKey` and the reconciler generates a random
 key. The plaintext is returned in the `POST /v1/admin/provisioning/reload`
@@ -227,7 +227,8 @@ trusted_issuers:
   - issuerUrl: https://login.microsoftonline.com/TENANT/v2.0
     expectedAudience: agledger
     # Which doors this anchor serves: agent (the cert exchange), admin (the
-    # /v1/admin/* bearer), principal (the AGLedger-On-Behalf-Of header), or
+    # SSO bearer on /v1/admin/* and the /v1 governance routes), principal (the
+    # AGLedger-On-Behalf-Of header), or
     # any, which is the default and serves all three.
     appliesTo: agent
     orgId: 018f2b6c-1234-7abc-8def-0123456789ab

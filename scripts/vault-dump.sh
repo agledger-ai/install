@@ -7,8 +7,9 @@ set -euo pipefail
 # Produces the NDJSON vault dump that the offline cryptographic verifier
 # consumes: one file per audit table (audit_vault, vault_checkpoints,
 # vault_signing_keys, vault_key_statements, org_admin_reads,
-# org_admin_reads_checkpoints), each row
-# carrying its canonical COSE_Sign1 bytes. It runs the dump
+# org_admin_reads_checkpoints, vault_history_seals, vault_history_seal_leaves,
+# vault_batch_heads, vault_batch_leaves), each row carrying its canonical
+# COSE_Sign1 bytes where it has one. It runs the dump
 # tool that already ships inside the AGLedger image (dist/scripts/dump-vault.js),
 # so no source checkout, Node.js, or pnpm is required on the host.
 #
@@ -38,7 +39,7 @@ log() { printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1"; }
 die() { log "ERROR: $1"; exit 1; }
 
 usage() {
-  sed -n '4,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 OUT_DIR=""
@@ -107,7 +108,7 @@ for f in "${ABS_OUT}"/*.ndjson; do
 done
 log ""
 log "Verify this dump offline:"
-log "  npx -y @agledger/verify@2.0.0 ${ABS_OUT} --trust-anchor <pin>"
+log "  npx -y @agledger/verify@3.0.0 ${ABS_OUT} --trust-anchor <pin>"
 log ""
 log "<pin> is the 'Vault signing key pin' install.sh printed (sha256 of the"
 log "signing key's public half); without --trust-anchor the verdict is"

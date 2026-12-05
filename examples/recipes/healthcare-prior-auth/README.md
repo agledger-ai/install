@@ -10,9 +10,9 @@ record. ("Halcyon" is a sample plan name; rename the types to whatever you like.
 the payer's utilization-management system (and, for contested cases, by the payer's
 medical director), never by AGLedger. AGLedger notarizes what the payer system decided
 (attributed, hash-chained, and tamper-evident) and holds the medical director's verdict
-at the seam. It is a notary, not an adjudicator: it does not judge whether a denial was
-correct; it records what was decided, by whom, and when. The payer system and the
-medical director are the deciders.
+at the seam. Acceptance is the payer's: the payer system and the medical director decide
+whether a denial stands, and AGLedger signs what was decided, by whom, and when into the
+record.
 
 This recipe was built and exercised against a reference HL7 Da Vinci payer system (the
 Burden-Reduction br-payer Prior Authorization Support service) driving real PAS
@@ -26,7 +26,7 @@ medical-necessity determination comes from the payer's utilization-management sy
 Da Vinci PAS / X12 278; AGLedger captures it at the seam rather than re-deriving it:
 
 ```
-  Provider           Payer system of record (Da Vinci PAS / X12 278)     AGLedger (notary + gate)
+  Provider           Payer system of record (Da Vinci PAS / X12 278)     AGLedger (record + gate)
   --------           -----------------------------------------------    ------------------------
   submit PA   -----▶  $submit → ClaimResponse (X12 review action)
                       A1 certified / A3 not-required  ---------------▶  notarize disposition (terminal)
@@ -37,7 +37,7 @@ Da Vinci PAS / X12 278; AGLedger captures it at the seam rather than re-deriving
 ```
 
 Clean auto-adjudications (A1 certified, A3 not-required) are notarize-only and terminal:
-the common path. The notary earns its place on the contested path: A2 (denied) and
+the common path. The ledger earns its place on the contested path: A2 (denied) and
 A4 (pended) route to a medical director, whose accept/reject verdict AGLedger holds and
 signs. An appeal appends a fresh re-determination without rewriting the original chain.
 
@@ -50,8 +50,8 @@ whose verdict is rendered by a human and held by AGLedger.
 | # | Type | Lifecycle | Purpose |
 |---|------|-----------|---------|
 | 01 | `halcyon-pa-request-v1` | notarize-only | The PA request as submitted by the provider: the signed "this is what we submitted" artifact, carrying the urgency that starts the 72h-expedited / 7-day-standard decision clock. The root record every step references by `claimId`. |
-| 02 | `halcyon-pa-disposition-v1` | notarize-only | The payer system's auto-adjudication (Da Vinci PAS `ClaimResponse`, X12 review-action code) captured at the seam. A1/A3 terminal; A2/A4 escalate. |
-| 03 | `halcyon-pa-determination-v1` | **principal-gate** | The medical director's verdict on a contested disposition. `denialBasis` is conditional-required when a denial is upheld. The hero gate. |
+| 02 | `halcyon-pa-disposition-v1` | notarize-only | The payer system's auto-adjudication (Da Vinci PAS `ClaimResponse`, X12 review-action code) captured at the seam. Every disposition record is terminal at RECORDED; for A2/A4 the orchestrator escalates by opening a `halcyon-pa-determination-v1` record. |
+| 03 | `halcyon-pa-determination-v1` | **principal-gate** | The medical director's verdict on a contested disposition. `denialBasis` is conditional-required when the reviewer's recommendation is `uphold`. The hero gate. |
 | 04 | `halcyon-pa-appeal-v1` | **principal-gate** | Appeal, peer-to-peer, or external-IRO re-determination via `appealOfRef`; appends, never rewrites. |
 
 ## Install
@@ -94,7 +94,7 @@ The recipe gives you the chain; the deployment wires the cross-checks around it.
   decisions.
 - **Notify and SSRF.** Webhook deliveries to a private or in-cluster sink need
   `SSRF_ALLOW_CIDRS`; private, link-local, and metadata IPs are blocked at connect
-  otherwise. Use `signingAlg: ed25519` for offline-verifiable deliveries.
+  otherwise. Use the vault key's `signingAlg` (`ml-dsa-87` by default, `ecdsa-p384-sha384` on a FIPS host) for offline-verifiable deliveries.
 - **CMS-0057-F mapping.** `urgency` drives the 72h-expedited / 7-day-standard decision
   clock; the determination's `denialBasis` and `denialReasonCode` carry the
   specific-denial-reason obligation. Your operator owns conformance; the recipe provides

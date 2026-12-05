@@ -26,13 +26,14 @@ subscriptions:
   # user. No recordTypes, so it receives every type in the recipe.
   # moderation-ops
   - url: https://moderation-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created               # a flag received, or an enforcement decision opened
       - record.completion_submitted  # a moderator submitted a determination
       - record.gate_complete         # a lead/reviewer rendered accept/reject
       - record.fulfilled             # an enforcement decision or appeal authorized
-      - record.failed                # an incomplete determination rejected
+      - record.completion_invalid    # a determination that failed its completion schema
+      - record.failed                # an enforcement decision or appeal verdict rejected (an incomplete determination is record.completion_invalid)
       - signal.emitted               # terminal signal fired
   # Transparency / appeal channel: the regulator-facing and appeal records, routed to
   # the compliance queue. recordTypes pins it to dsa-transparency-submission-v1 (the
@@ -41,7 +42,7 @@ subscriptions:
   # here.
   # transparency-and-appeals
   - url: https://compliance-queue.example.com/agledger
-    signingAlg: ed25519       # vault-signed, offline-verifiable, for a regulator-facing audit trail
+    signingAlg: ml-dsa-87     # vault-signed, offline-verifiable, for a regulator-facing audit trail
     eventTypes:
       - record.created
       - record.gate_complete

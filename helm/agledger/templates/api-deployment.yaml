@@ -32,6 +32,17 @@ spec:
         {{- with (include "agledger.secretChecksum" .) }}
         checksum/secret: {{ . }}
         {{- end }}
+        {{- /* The provisioning reconcile runs in this process, at boot, on
+               SIGHUP and on POST /v1/admin/provisioning/reload, so a change to
+               the chart's provisioning ConfigMap has to roll these pods or a
+               helm upgrade applies none of it. Only the bytes the chart renders
+               are hashed: a ConfigMap named in provisioning.existingConfigMaps
+               is the operator's, and its edits reach the mounted directory on
+               the kubelet's sync period, followed by a reload call. */}}
+        {{- $provisioning := include (print $.Template.BasePath "/provisioning-configmap.yaml") . }}
+        {{- if trim $provisioning }}
+        checksum/provisioning: {{ $provisioning | sha256sum }}
+        {{- end }}
         {{- /* Annotation-based discovery has no way to carry a credential: the
                conventional kubernetes-pods scrape job reads these three keys and
                nothing else. /metrics is gated by default under
@@ -72,7 +83,7 @@ spec:
               protocol: TCP
           envFrom:
             - configMapRef:
-                name: {{ include "agledger.fullname" . }}
+                name: {{ include "agledger.runtimeConfigMap" . }}
             - secretRef:
                 name: {{ include "agledger.secretName" . }}
             {{- with .Values.extraEnvFrom }}

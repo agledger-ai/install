@@ -1,14 +1,21 @@
-{{- include "agledger.validateValues" . -}}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ include "agledger.fullname" . }}
-  labels:
-    {{- include "agledger.labels" . | nindent 4 }}
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-10"
-data:
+{{- /*
+Two ConfigMaps carry the same data.
+
+The hook copy, named after the release, is written before the pre-upgrade
+Jobs (weight -10) and is what the migration and preflight Jobs read: they
+have to run under the values the upgrade brings. It is written whether or not
+the upgrade then succeeds.
+
+The runtime copy (-runtime) is an ordinary release resource, which Helm applies
+only after every pre-upgrade hook has succeeded. The API and Worker
+Deployments and the post-restore CronJob read it, so an upgrade a hook refuses
+leaves the running pods' configuration as it was, and a pod rescheduled after
+the refusal starts under the values it was serving with. On an external
+database the hooks that can refuse are the backup, the migration and the
+preflight; on bundled Postgres the migration is an ordinary resource applied
+with the Deployments (migration-job.yaml), so only the backup hook can.
+*/}}
+{{- define "agledger.configData" }}
   NODE_ENV: {{ .Values.config.nodeEnv | quote }}
   PORT: "3000"
   HOST: "0.0.0.0"
@@ -46,9 +53,6 @@ data:
   RATE_LIMIT_STORE: {{ $rateLimitStore | quote }}
   CORS_ENABLED: {{ .Values.config.corsEnabled | quote }}
   HELMET_ENABLED: {{ .Values.config.helmetEnabled | quote }}
-  {{- if .Values.config.allowNonDefaultSigningAlg }}
-  AGLEDGER_ALLOW_NON_DEFAULT_SIGNING_ALG: "true"
-  {{- end }}
   {{- /* Both or neither: OPENSSL_CONF activates the provider, and AGLEDGER_FIPS
          makes the Server refuse to boot if it is not active, so a pod whose
          provider failed to load cannot run while claiming FIPS. */}}
@@ -59,6 +63,12 @@ data:
   DATABASE_POOL_MAX: {{ include "agledger.positiveWholeNumber" (dict "value" .Values.database.poolMax "name" "database.poolMax" "max" 262143) | quote }}
   DATABASE_IDLE_IN_TX_TIMEOUT_MS: {{ include "agledger.idleInTxTimeoutMs" . | quote }}
   DATABASE_STATEMENT_TIMEOUT_MS: {{ include "agledger.statementTimeoutMs" . | quote }}
+  {{- with (include "agledger.databaseSizeAlertGb" .) }}
+  DATABASE_SIZE_ALERT_GB: {{ . | quote }}
+  {{- end }}
+  {{- with (include "agledger.backupMaxAgeHours" .) }}
+  BACKUP_MAX_AGE_HOURS: {{ . | quote }}
+  {{- end }}
   WORKER_HEALTH_PORT: {{ .Values.worker.healthPort | quote }}
   {{- if .Values.config.nodeExtraCaCerts }}
   NODE_EXTRA_CA_CERTS: {{ .Values.config.nodeExtraCaCerts | quote }}
@@ -91,6 +101,18 @@ data:
   {{- if (.Values.signing).trustAnchors }}
   VAULT_TRUST_ANCHORS: {{ .Values.signing.trustAnchors | quote }}
   {{- end }}
+  {{- with (.Values.signing).cadence }}
+  {{- if not (has . (list "per-entry" "batched")) }}
+  {{- fail (printf "signing.cadence is %q; it takes per-entry or batched" .) }}
+  {{- end }}
+  AGLEDGER_VAULT_SIGNING_CADENCE: {{ . | quote }}
+  {{- end }}
+  {{- if (.Values.signing).batchMaxWaitMs }}
+  AGLEDGER_VAULT_BATCH_MAX_WAIT_MS: {{ include "agledger.positiveWholeNumber" (dict "value" .Values.signing.batchMaxWaitMs "name" "signing.batchMaxWaitMs" "max" 60000) | quote }}
+  {{- end }}
+  {{- if (.Values.signing).batchMaxEntries }}
+  AGLEDGER_VAULT_BATCH_MAX_ENTRIES: {{ include "agledger.positiveWholeNumber" (dict "value" .Values.signing.batchMaxEntries "name" "signing.batchMaxEntries" "max" 10000) | quote }}
+  {{- end }}
   {{- if (.Values.signing).distrustedKeys }}
   VAULT_DISTRUSTED_KEYS: {{ .Values.signing.distrustedKeys | quote }}
   {{- end }}
@@ -106,3 +128,27 @@ data:
   {{- if (.Values.marketplace).publicKeyVersion }}
   AWS_MARKETPLACE_PUBLIC_KEY_VERSION: {{ (.Values.marketplace).publicKeyVersion | quote }}
   {{- end }}
+{{- end -}}
+{{- include "agledger.validateValues" . -}}
+{{- include "agledger.assertIssuerUnchanged" . -}}
+{{- include "agledger.assertInstanceIdUnchanged" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agledger.fullname" . }}
+  labels:
+    {{- include "agledger.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+data:
+{{ include "agledger.configData" . }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "agledger.runtimeConfigMap" . }}
+  labels:
+    {{- include "agledger.labels" . | nindent 4 }}
+data:
+{{ include "agledger.configData" . }}

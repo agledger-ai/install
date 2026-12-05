@@ -24,7 +24,7 @@ subscriptions:
   # seven types, for the employer's own audit trail. Unscoped on purpose.
   # screening-ops
   - url: https://screening-events.example.com/agledger
-    signingAlg: hmac          # or ed25519 for vault-signed, offline-verifiable deliveries
+    signingAlg: hmac          # or ml-dsa-87 (ecdsa-p384-sha384 on a FIPS host) for vault-signed deliveries
     eventTypes:
       - record.created               # an order, report, assessment, notice, or gate opened
       - record.completion_submitted  # gate evidence submitted (adjudication outcome, wait clock, assessment)
@@ -39,7 +39,7 @@ subscriptions:
   # candidate (and the CRA or a managed service owns the physical letter).
   # candidate-notices
   - url: https://candidate-notices.example.com/agledger
-    signingAlg: ed25519       # durable, offline-verifiable proof the notice was issued and when
+    signingAlg: ml-dsa-87     # durable, offline-verifiable proof the notice was issued and when
     eventTypes:
       - record.created               # pre-adverse notice issued (T0), or the final-action record opened
       - record.gate_complete         # the final adverse-action verdict rendered

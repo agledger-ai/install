@@ -189,7 +189,7 @@ number of milliseconds.
 {{- if not (kindIs "invalid" $raw) -}}
 {{- if or (kindIs "float64" $raw) (kindIs "int64" $raw) (kindIs "int" $raw) -}}
 {{- $ms = int $raw -}}
-{{- else if and (kindIs "string" $raw) (regexMatch "^[0-9]+$" $raw) -}}
+{{- else if and (kindIs "string" $raw) (regexMatch "^(0|[1-9][0-9]*)$" $raw) -}}
 {{- $ms = int $raw -}}
 {{- else -}}
 {{- fail (printf "database.idleInTxTimeoutMs must be a whole number of milliseconds, not %#v (%s). No unit suffix: write 30000, not \"30s\". Set 0 to disable the idle-in-transaction auto-rollback." $raw (kindOf $raw)) -}}
@@ -218,7 +218,7 @@ kind-checked as the timeout helpers above check theirs and rendered through
 {{- $n = int64 $raw -}}
 {{- else if and (kindIs "float64" $raw) (eq (float64 (int64 $raw)) $raw) -}}
 {{- $n = int64 $raw -}}
-{{- else if and (kindIs "string" $raw) (regexMatch "^[0-9]+$" $raw) -}}
+{{- else if and (kindIs "string" $raw) (regexMatch "^(0|[1-9][0-9]*)$" $raw) -}}
 {{- $n = int64 $raw -}}
 {{- else -}}
 {{- fail (printf "%s must be a whole number, not %#v (%s)." .name $raw (kindOf $raw)) -}}
@@ -227,6 +227,55 @@ kind-checked as the timeout helpers above check theirs and rendered through
 {{- fail (printf "%s must be a whole number from 1 to %d, not %#v." .name (int64 .max) $raw) -}}
 {{- end -}}
 {{- $n -}}
+{{- end -}}
+
+{{/*
+BACKUP_MAX_AGE_HOURS, from backup.maxAgeHours: a whole number of hours from 0
+to 87600, the range the Server accepts. Prints the number (0 included, which
+turns the WARN off), or nothing when unset, which leaves the Server's default.
+Refuses anything else at render time rather than leaving the Server to refuse
+it at boot.
+*/}}
+{{- define "agledger.backupMaxAgeHours" -}}
+{{- $raw := (.Values.backup).maxAgeHours -}}
+{{- if not (or (kindIs "invalid" $raw) (and (kindIs "string" $raw) (eq $raw ""))) -}}
+{{- $n := -1 -}}
+{{- if or (kindIs "int64" $raw) (kindIs "int" $raw) -}}
+{{- $n = int64 $raw -}}
+{{- else if and (kindIs "float64" $raw) (eq (float64 (int64 $raw)) $raw) -}}
+{{- $n = int64 $raw -}}
+{{- else if and (kindIs "string" $raw) (regexMatch "^(0|[1-9][0-9]*)$" $raw) -}}
+{{- $n = int64 $raw -}}
+{{- end -}}
+{{- if or (lt $n 0) (gt $n 87600) -}}
+{{- fail (printf "backup.maxAgeHours must be a whole number of hours from 0 to 87600, not %#v (%s)." $raw (kindOf $raw)) -}}
+{{- end -}}
+{{- $n -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+DATABASE_SIZE_ALERT_GB, from database.sizeAlertGb: a whole number of GB (10^9
+bytes) from 0 to 1000000, the range the Server accepts. Prints the number, or
+nothing for 0 or an unset value, which publish no threshold. Refuses anything
+else at render time rather than leaving the Server to refuse it at boot.
+*/}}
+{{- define "agledger.databaseSizeAlertGb" -}}
+{{- $raw := (.Values.database).sizeAlertGb -}}
+{{- if not (or (kindIs "invalid" $raw) (and (kindIs "string" $raw) (eq $raw ""))) -}}
+{{- $n := -1 -}}
+{{- if or (kindIs "int64" $raw) (kindIs "int" $raw) -}}
+{{- $n = int64 $raw -}}
+{{- else if and (kindIs "float64" $raw) (eq (float64 (int64 $raw)) $raw) -}}
+{{- $n = int64 $raw -}}
+{{- else if and (kindIs "string" $raw) (regexMatch "^(0|[1-9][0-9]*)$" $raw) -}}
+{{- $n = int64 $raw -}}
+{{- end -}}
+{{- if or (lt $n 0) (gt $n 1000000) -}}
+{{- fail (printf "database.sizeAlertGb must be a whole number of GB from 0 to 1000000, not %#v (%s)." $raw (kindOf $raw)) -}}
+{{- end -}}
+{{- if gt $n 0 -}}{{ $n }}{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -246,7 +295,7 @@ below sets one. Pin a value here to be independent of the server.
 {{- if not (kindIs "invalid" $raw) -}}
 {{- if or (kindIs "float64" $raw) (kindIs "int64" $raw) (kindIs "int" $raw) -}}
 {{- $ms = int $raw -}}
-{{- else if and (kindIs "string" $raw) (regexMatch "^[0-9]+$" $raw) -}}
+{{- else if and (kindIs "string" $raw) (regexMatch "^(0|[1-9][0-9]*)$" $raw) -}}
 {{- $ms = int $raw -}}
 {{- else -}}
 {{- fail (printf "database.statementTimeoutMs must be a whole number of milliseconds, not %#v (%s). No unit suffix: write 30000, not \"30s\". Set 0 to inherit the server's statement_timeout." $raw (kindOf $raw)) -}}
@@ -279,6 +328,235 @@ Included from configmap.yaml (always rendered) and from permissionArgs (reached
 by both workloads), so the message names the block instead of surfacing as a
 nil-pointer deref from whichever template Helm happened to render first.
 */}}
+{{/*
+The fewest pods a workload runs: the HPA's minReplicas when its autoscaler is
+on, otherwise its replicaCount. A PodDisruptionBudget is satisfiable through a
+voluntary eviction only when this floor is above minAvailable, so it decides
+whether the budget renders at all. $1 is "api" or "worker".
+*/}}
+{{- define "agledger.replicaFloor" -}}
+{{- $root := index . 0 -}}
+{{- $component := index . 1 -}}
+{{- if eq $component "api" -}}
+{{- if ($root.Values.hpa).enabled -}}{{ int $root.Values.hpa.minReplicas }}{{- else -}}{{ int $root.Values.api.replicaCount }}{{- end -}}
+{{- else -}}
+{{- if (($root.Values.worker).autoscaling).enabled -}}{{ int $root.Values.worker.autoscaling.minReplicas }}{{- else -}}{{ int $root.Values.worker.replicaCount }}{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when the workload's PodDisruptionBudget renders: the budget is enabled
+and the workload runs more than one pod. One pod under minAvailable: 1 refuses
+every voluntary eviction, so a node drain never finishes; with no budget the
+drain evicts the pod and the Deployment reschedules it. $1 is the budget's
+values block, $2 the replica floor.
+*/}}
+{{- define "agledger.pdbRenders" -}}
+{{- $pdb := index . 0 | default dict -}}
+{{- $floor := index . 1 | int -}}
+{{- if and $pdb.enabled (gt $floor 1) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+The NOTES.txt warning for a rendered PodDisruptionBudget whose integer
+minAvailable is not below the replica floor: such a budget admits no voluntary
+eviction while every pod is up, so it blocks node drains exactly as a single
+replica does. It renders as written, since an upgrade must take the values the
+release already runs on. A percentage is left to Kubernetes, which rounds it up
+against the live pod count. $1 is the values path, $2 the budget block, $3 the
+floor, $4 the floor's source. Prints nothing when the budget is satisfiable.
+*/}}
+{{- define "agledger.pdbWarning" -}}
+{{- $path := index . 0 -}}
+{{- $pdb := index . 1 | default dict -}}
+{{- $floor := index . 2 | int -}}
+{{- $source := index . 3 -}}
+{{- if include "agledger.pdbRenders" (list $pdb $floor) -}}
+{{- $min := $pdb.minAvailable -}}
+{{- if and (not (kindIs "string" $min)) (ge (int $min) $floor) -}}
+{{- printf "%s.minAvailable is %d and %s is %d, so this PodDisruptionBudget permits no voluntary eviction while every pod is up: a node drain waits on it until a pod is lost some other way. Set %s.minAvailable below %d, or raise %s." $path (int $min) $source $floor $path $floor $source -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Refuses a render that changes the AGLEDGER_EXTERNAL_URL the release carries,
+unless issuerChange.confirmedUrl names the new value.
+
+The Server records the issuer it signs under in its database on the first boot
+and refuses to boot under another value that is not an announced successor.
+The chart cannot see the database, only the value the release's ConfigMap
+carries now, read with `lookup`. An upgrade whose newly derived value differs
+(an edited config.externalUrl, or a changed ingress.hosts[0] or route.host
+while it is unset) would replace that ConfigMap in a pre-upgrade hook and roll
+pods that may refuse to boot; on bundled PostgreSQL, where no preflight Job
+runs and the Deployments Recreate, that is an outage. So the render fails
+first, before any hook or pod moves.
+
+The render cannot tell a change from a revert. The ConfigMap can carry a value
+the database does not record: after a restore into a release configured for
+another URL, or after an upgrade whose pods refused to boot. Setting the URL back
+to the recorded issuer is then the fix, and it differs from the ConfigMap too.
+issuerChange.confirmedUrl is the operator saying the new value is meant, in
+either case: a successor announced with POST /v1/admin/issuer/change, or the
+issuer the database records (GET /v1/admin/issuer, or the post-restore Job's
+output), with no announcement needed. The pods' boot check still decides.
+
+A first install, and any render that cannot see the cluster (helm template, a
+GitOps renderer), has no live value, and the boot check is the guard there.
+`.live`, `.next`, `.confirmed`, `.namespace` and `.configMap` are passed in so
+the comparison is testable on its own.
+*/}}
+{{- define "agledger.issuerChangeRefusal" -}}
+{{- if and .live (ne .live .next) (ne (.confirmed | default "") .next) -}}
+{{- fail (printf "This upgrade changes AGLEDGER_EXTERNAL_URL from %s (what the release's ConfigMap carries now) to %s, and the chart cannot see which of the two the database records. The Server refuses to boot under any value other than the issuer its database records or a successor it announced, so nothing has been changed yet.\n\nRead the recorded issuer first: GET /v1/admin/issuer on a Server that is up, or the post-restore Job's log after a restore.\n\nIf %s IS the recorded issuer (a restore, an upgrade whose pods refused to boot, a rollback): set it back, no announcement needed:\n  --set config.externalUrl=%s --set issuerChange.confirmedUrl=%s\n\nIf %s is a new issuer: announce it first, with POST /v1/admin/issuer/change {\"issuer\": \"%s\"} on a platform key against a Server running under the recorded issuer, then:\n  --set config.externalUrl=%s --set issuerChange.confirmedUrl=%s\n\nTo keep %s instead, set config.externalUrl=%s (it also answers for a changed ingress.hosts[0] or route.host). The value the ConfigMap carries: kubectl -n %s get configmap %s -o jsonpath='{.data.AGLEDGER_EXTERNAL_URL}'" .live .next .next .next .next .next .next .next .next .live .live .namespace .configMap) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The ConfigMap the running pods read. A release from before the runtime copy
+existed has only the hook copy, which its pods read.
+*/}}
+{{- define "agledger.runtimeConfigMap" -}}
+{{- printf "%s-runtime" (include "agledger.fullname" .) -}}
+{{- end -}}
+
+{{- /*
+The live issuer is the one the running pods carry: the runtime ConfigMap's,
+or the hook copy's on an upgrade from a release that had no runtime copy. Not
+the hook copy's once a runtime copy exists, since an upgrade a hook refused
+has rewritten that one and left the pods as they were.
+*/}}
+{{- define "agledger.assertIssuerUnchanged" -}}
+{{- $runtimeName := include "agledger.runtimeConfigMap" . -}}
+{{- $runtime := (lookup "v1" "ConfigMap" .Release.Namespace $runtimeName) | default dict -}}
+{{- $name := $runtimeName -}}
+{{- $existing := $runtime -}}
+{{- if not $runtime -}}
+{{- $name = include "agledger.fullname" . -}}
+{{- $existing = (lookup "v1" "ConfigMap" .Release.Namespace $name) | default dict -}}
+{{- end -}}
+{{- $live := (get ($existing.data | default dict) "AGLEDGER_EXTERNAL_URL") | default "" -}}
+{{- include "agledger.issuerChangeRefusal" (dict "live" $live "next" (include "agledger.externalUrl" .) "confirmed" ((.Values.issuerChange).confirmedUrl | default "") "namespace" .Release.Namespace "configMap" $name) -}}
+{{- end -}}
+
+{{/*
+Refuses a render that changes the AGLEDGER_INSTANCE_ID the release carries,
+unless instanceIdChange.confirmedId names the new value.
+
+The Server records the instance id it first boots with and refuses a boot under
+another one an operator chose, so an upgrade that rewrites the ConfigMap with a
+different id rolls pods that crash-loop. Worse, the pre-upgrade hook has then
+rewritten the ConfigMap, and `agledger.instanceId` reads an unset instanceId back
+from it, so unsetting the value afterwards keeps the id that was refused. The
+render fails first, before any hook or pod moves, the way a changed issuer does.
+
+The render cannot tell a change from a revert: after a restore, or an upgrade
+whose pods refused to boot, the ConfigMap carries an id the database does not,
+and setting the recorded one back differs from the ConfigMap too.
+instanceIdChange.confirmedId is the operator saying the new value is meant. The
+pods' boot check still decides.
+
+A first install, and any render that cannot see the cluster, has no live value,
+and the boot check is the guard there. `.live`, `.next`, `.confirmed`,
+`.namespace` and `.configMap` are passed in so the comparison is testable on its
+own.
+*/}}
+{{- define "agledger.instanceIdChangeRefusal" -}}
+{{- if and .live (ne .live .next) (ne (.confirmed | default "") .next) -}}
+{{- fail (printf "This upgrade changes AGLEDGER_INSTANCE_ID from %s (what the release's ConfigMap carries now) to %s, and the chart cannot see which of the two the database records. The Server refuses to boot under an instance id other than the one its database records, so nothing has been changed yet. Unsetting instanceId does not help: an unset value keeps the ConfigMap's.\n\nTo keep %s, drop the instanceId override or set it to %s.\n\nIf %s IS the id the database records (a restore, an upgrade whose pods refused to boot, a rollback), confirm it:\n  --set instanceId=%s --set instanceIdChange.confirmedId=%s\nThe post-restore Job prints the database's id as POST_RESTORE_INSTANCE_ID; on a Server that is up, its anchors are under vault-anchors/<id>/.\n\nThe value the ConfigMap carries: kubectl -n %s get configmap %s -o jsonpath='{.data.AGLEDGER_INSTANCE_ID}'" .live .next .live .live .next .next .next .namespace .configMap) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The live instance id, read the way agledger.assertIssuerUnchanged reads the
+live issuer: the runtime ConfigMap's, or the hook copy's on a release that has
+no runtime copy.
+*/}}
+{{- define "agledger.assertInstanceIdUnchanged" -}}
+{{- $runtimeName := include "agledger.runtimeConfigMap" . -}}
+{{- $runtime := (lookup "v1" "ConfigMap" .Release.Namespace $runtimeName) | default dict -}}
+{{- $name := $runtimeName -}}
+{{- $existing := $runtime -}}
+{{- if not $runtime -}}
+{{- $name = include "agledger.fullname" . -}}
+{{- $existing = (lookup "v1" "ConfigMap" .Release.Namespace $name) | default dict -}}
+{{- end -}}
+{{- $live := (get ($existing.data | default dict) "AGLEDGER_INSTANCE_ID") | default "" -}}
+{{- include "agledger.instanceIdChangeRefusal" (dict "live" $live "next" (include "agledger.instanceId" .) "confirmed" ((.Values.instanceIdChange).confirmedId | default "") "namespace" .Release.Namespace "configMap" $name) -}}
+{{- end -}}
+
+{{/*
+The two-stage route a FIPS host takes to an ES384 vault key when its chain was
+signed by a key the FIPS provider cannot load.
+*/}}
+{{- define "agledger.fipsTwoStageRoute" -}}
+The FIPS provider cannot load an Ed25519, ES256 or ML-DSA key, and the predecessor has to sign the succession that admits the new key, so the move takes two releases. First, on a release with fips.enabled false, set an ES384 VAULT_SIGNING_KEY (generate-signing-key.js --algorithm es384) with the old key as VAULT_SIGNING_KEY_PREVIOUS, and retire the old key. Then remove the predecessor setting and set fips.enabled true (README.md, "FIPS 140 hosts"). A FIPS host cannot verify entries the old key signed: they count as unsupportedAlgorithm, and an offline verifier on a host not in FIPS mode is what checks that history.
+{{- end -}}
+
+{{/*
+Refuse a vault signing key the pods would refuse at boot, for a value the chart
+can read at render. `value` is the key as written (PKCS#8 DER in base64, or PEM
+around it), `source` names where it came from in the message, `slot` is
+"current" or "previous", and `fips` is whether fips.enabled is set. The
+algorithm is the OID in the AlgorithmIdentifier near the start of the DER:
+Ed25519 06 03 2b 65 70, P-256 06 08 2a 86 48 ce 3d 03 01 07, P-384 06 05 2b
+81 04 00 22, ML-DSA-65 and ML-DSA-87 60 86 48 01 65 03 04 03 12 and 13.
+Ed25519 and P-256 keys sign nothing on any host, and so are refused as the
+current key and accepted as the predecessor; a FIPS provider loads neither
+Ed25519 nor ML-DSA, so under fips.enabled those are refused in both slots, and
+an ML-DSA key as the current key.
+*/}}
+{{- define "agledger.refuseVaultKey" -}}
+{{- $head := .value | replace "-----BEGIN PRIVATE KEY-----" "" | replace "-----END PRIVATE KEY-----" "" | nospace | b64dec | trunc 32 -}}
+{{- $ed := contains "\x06\x03\x2b\x65\x70" $head -}}
+{{- $es256 := contains "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07" $head -}}
+{{- $mldsa := or (contains "\x60\x86\x48\x01\x65\x03\x04\x03\x13" $head) (contains "\x60\x86\x48\x01\x65\x03\x04\x03\x12" $head) -}}
+{{- if eq .slot "current" -}}
+{{- if or $ed $es256 -}}
+{{- fail (printf "%s is an %s key, which this release verifies but no longer signs with, so every pod would stop at boot. Move it to VAULT_SIGNING_KEY_PREVIOUS, where it signs the succession that admits its replacement, and set VAULT_SIGNING_KEY to a new key (generate-signing-key.js%s). Entries it signed keep verifying under it.%s" .source (ternary "Ed25519" "ES256 (P-256)" $ed) (ternary " --algorithm es384" "" .fips) (ternary (printf " %s" (include "agledger.fipsTwoStageRoute" .)) "" .fips)) -}}
+{{- end -}}
+{{- if and .fips $mldsa -}}
+{{- fail (printf "fips.enabled is set and %s is an ML-DSA key. The FIPS provider computes ML-DSA no more than it loads it, so every pod would stop at boot. Set an ES384 VAULT_SIGNING_KEY (generate-signing-key.js --algorithm es384). %s" .source (include "agledger.fipsTwoStageRoute" .)) -}}
+{{- end -}}
+{{- else if and .fips (or $ed $mldsa) -}}
+{{- fail (printf "fips.enabled is set and %s is an %s key. The FIPS provider cannot load it, so every pod would stop at boot. %s" .source (ternary "Ed25519" "ML-DSA" $ed) (include "agledger.fipsTwoStageRoute" .)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Every place the chart can see a vault key before the pods start: a Secret named
+by secrets.existingSecret, read with `lookup` (which answers nothing under `helm
+template`, so a renderer is not refused here, and the key-check init container
+of the migration Job is what asks), the chart Secret's predecessor, and inline
+extraEnv entries. The chart's own secrets.vaultSigningKey is refused in
+secret.yaml, where it is written.
+*/}}
+{{- define "agledger.assertVaultKeys" -}}
+{{- $fips := (.Values.fips).enabled | default false -}}
+{{- $kms := (.Values.signing).kmsKeyArn -}}
+{{- if .Values.secrets.existingSecret -}}
+{{- $data := (lookup "v1" "Secret" .Release.Namespace .Values.secrets.existingSecret).data | default dict -}}
+{{- $name := .Values.secrets.existingSecret -}}
+{{- if and (not $kms) (get $data "VAULT_SIGNING_KEY") -}}
+{{- include "agledger.refuseVaultKey" (dict "value" (get $data "VAULT_SIGNING_KEY" | b64dec) "source" (printf "VAULT_SIGNING_KEY in the Secret %s (secrets.existingSecret)" $name) "slot" "current" "fips" $fips) -}}
+{{- end -}}
+{{- if get $data "VAULT_SIGNING_KEY_PREVIOUS" -}}
+{{- include "agledger.refuseVaultKey" (dict "value" (get $data "VAULT_SIGNING_KEY_PREVIOUS" | b64dec) "source" (printf "VAULT_SIGNING_KEY_PREVIOUS in the Secret %s (secrets.existingSecret)" $name) "slot" "previous" "fips" $fips) -}}
+{{- end -}}
+{{- else if .Values.secrets.vaultSigningKeyPrevious -}}
+{{- include "agledger.refuseVaultKey" (dict "value" .Values.secrets.vaultSigningKeyPrevious "source" "secrets.vaultSigningKeyPrevious" "slot" "previous" "fips" $fips) -}}
+{{- end -}}
+{{- range ($.Values.extraEnv | default list) -}}
+{{- if and .value (eq (.name | default "") "VAULT_SIGNING_KEY") -}}
+{{- include "agledger.refuseVaultKey" (dict "value" (toString .value) "source" "extraEnv VAULT_SIGNING_KEY" "slot" "current" "fips" $fips) -}}
+{{- end -}}
+{{- if and .value (eq (.name | default "") "VAULT_SIGNING_KEY_PREVIOUS") -}}
+{{- include "agledger.refuseVaultKey" (dict "value" (toString .value) "source" "extraEnv VAULT_SIGNING_KEY_PREVIOUS" "slot" "previous" "fips" $fips) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "agledger.validateValues" -}}
 {{- range $block := list "permission" "networkPolicy" "pdb" "postRestore" -}}
 {{- if kindIs "invalid" (index $.Values $block) -}}
@@ -290,18 +568,29 @@ nil-pointer deref from whichever template Helm happened to render first.
 {{- fail (printf "%s is null. Every workload reads settings out of that block, so there is no \"off\" for the chart to fall back to. Override the keys you need under %s rather than nulling the block." $block $block) -}}
 {{- end -}}
 {{- end -}}
+{{- include "agledger.assertVaultKeys" . -}}
 {{- range (concat ($.Values.extraEnv | default list) (($.Values.migrate).extraEnv | default list)) -}}
 {{- if eq (.name | default "") "AGLEDGER_INSTANCE_ID" -}}
 {{- fail "extraEnv sets AGLEDGER_INSTANCE_ID, which the chart already supplies through its ConfigMap from the instanceId value. Kubernetes keeps both, an explicit env entry wins over envFrom, and the pods would anchor under a prefix the ConfigMap does not name. Move the value to instanceId and drop the extraEnv entry." -}}
 {{- end -}}
 {{- end -}}
-{{- if and ($.Values.fips).enabled (not $.Values.config.allowNonDefaultSigningAlg) -}}
-{{- fail "fips.enabled is set but config.allowNonDefaultSigningAlg is not. The FIPS provider cannot compute Ed25519, so a FIPS Server signs with an ES256 vault key, and the Server boots on a non-default algorithm only with that acknowledgment. Set config.allowNonDefaultSigningAlg=true and an ES256 secrets.vaultSigningKey (generate-signing-key.js --algorithm es256; helm-install.sh does both when AGLEDGER_FIPS=true)." -}}
+{{/* A federation signing key the pods would refuse at boot, written inline in
+     extraEnv, is refused here for the reason a vault key is: it renders,
+     installs, and then every pod stops at boot. An Ed25519 key signed
+     federation messages before 4.0.0 and signs none now; a FIPS provider
+     cannot load ML-DSA-87 either. The key is PKCS#8 DER in base64, and its
+     algorithm is the OID near the start (Ed25519 06 03 2b 65 70, ML-DSA-87
+     60 86 48 01 65 03 04 03 13). A key read from a Secret (valueFrom,
+     envFrom, secrets.existingSecret) is not visible here; the preflight Job
+     checks it. */}}
+{{- range (concat ($.Values.extraEnv | default list) (($.Values.migrate).extraEnv | default list)) -}}
+{{- if and (eq (.name | default "") "AGLEDGER_FEDERATION_SIGNING_KEY") .value -}}
+{{- $fedHead := (toString .value) | nospace | b64dec | trunc 32 -}}
+{{- if contains "\x06\x03\x2b\x65\x70" $fedHead -}}
+{{- fail "extraEnv sets AGLEDGER_FEDERATION_SIGNING_KEY to an Ed25519 key, which no longer signs federation messages, so every pod would stop at boot. Generate a new key (node dist/scripts/generate-federation-keys.js --stdout in the image this chart deploys, with --algorithm ES384 under fips.enabled or to peer with a FIPS Server) and set it as AGLEDGER_FEDERATION_SIGNING_KEY. Set this one as AGLEDGER_FEDERATION_SIGNING_KEY_PREVIOUS so the key history links the two, and run the federation handshake again with every peer." -}}
 {{- end -}}
-{{- if ($.Values.fips).enabled -}}
-{{- range ($.Values.extraEnv | default list) -}}
-{{- if eq (.name | default "") "AGLEDGER_FEDERATION_SIGNING_KEY" -}}
-{{- fail "fips.enabled is set and extraEnv sets AGLEDGER_FEDERATION_SIGNING_KEY. Federation signs with Ed25519, which the FIPS provider cannot compute, and a FIPS Server refuses to boot with a federation signing key set. Drop the extraEnv entry to run single-Server FIPS, or unset fips.enabled to federate." -}}
+{{- if and ($.Values.fips).enabled (contains "\x60\x86\x48\x01\x65\x03\x04\x03\x13" $fedHead) -}}
+{{- fail "fips.enabled is set and extraEnv sets AGLEDGER_FEDERATION_SIGNING_KEY to an ML-DSA-87 key. The FIPS provider loads ES384 keys only, so every pod would stop at boot. Generate an ES384 key with generate-federation-keys.js --stdout --algorithm ES384; every Server it peers with then needs an ES384 federation key too." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -342,10 +631,11 @@ which 2.x migrates.
 The Server's published identity: AGLEDGER_EXTERNAL_URL.
 
 This is the `iss` signed into every record, receipt and certificate. Rows
-already written carry it forever: changing it later does not rewrite them, it
-splits the chain into two issuers, and an offline verifier reading the old rows
-still resolves keys against the old one. So it is resolved once, here, and both
-the ConfigMap and NOTES.txt read the same answer.
+already written keep it, the Server records it in its database on the first
+boot and refuses to boot under another value, and moving off it takes the change
+procedure (POST /v1/admin/issuer/change, then an upgrade with
+issuerChange.confirmedUrl). So it is resolved once, here, and both the
+ConfigMap and NOTES.txt read the same answer.
 
 Resolution order: explicit config.externalUrl, then the first ingress host
 (https when TLS or an ALB certificate is configured, http otherwise), then
@@ -353,15 +643,15 @@ route.host (https when route.tls.enabled). Ingress and Route cannot both be
 on, so the last two never compete.
 
 With neither, a production render is refused rather than defaulted. A
-fallback would sign `https://localhost` into a permanent field on an install
+fallback would sign `https://localhost` into every row, and record it as the issuer, on an install
 whose operator was never asked, and nothing in the output would say so. Non-production
 keeps the fallback so `helm install` on a dev cluster still boots.
 
 The refusal is worded twice, because an install and an upgrade need opposite
 advice. On an install the operator is choosing an issuer, and the public
 URL is the right answer. On an upgrade they already HAVE one, often
-`https://localhost`, and the public URL is the one value that
-splits the chain. The upgrade branch names where to read the current issuer
+`https://localhost`, and the public URL is the one value the Server would
+refuse to boot under. The upgrade branch names where to read the current issuer
 instead of offering a new one.
 
 `.Release.IsUpgrade` is false under `helm template`, which is how Argo CD and
@@ -378,7 +668,7 @@ differ in emphasis, and neither may be unsafe on its own.
 {{- /* `allowPlainHttp` says TLS terminates in FRONT of this Ingress: a service
        mesh, or a load balancer holding the certificate and speaking HTTP to the
        cluster. The public URL in that arrangement is https, and this value is
-       the permanent `iss` of every record, so reading the missing `tls` block
+       the `iss` of every record the database records, so reading the missing `tls` block
        as http would sign a scheme the Server is not reached on. Same reasoning
        as $hasAlbSsl above, which is one concrete instance of it. */}}
 {{- $scheme := ternary "https" "http" (or (gt (len ((.Values.ingress).tls | default list)) 0) $hasAlbSsl ((.Values.ingress).allowPlainHttp)) -}}
@@ -390,9 +680,9 @@ differ in emphasis, and neither may be unsafe on its own.
 {{- if not $extUrl -}}
 {{- if eq .Values.config.nodeEnv "production" -}}
 {{- if .Release.IsUpgrade -}}
-{{- fail (printf "config.externalUrl is not set and nothing else supplies one, and this is an UPGRADE, so this install already has an issuer.\n\nAGLEDGER_EXTERNAL_URL is the issuer (`iss`) signed into every record, receipt and certificate already written. Those rows keep the issuer they were signed with. Setting a DIFFERENT value now does not correct them, it splits the chain into two issuers, and an offline verifier reading the old rows still resolves keys against the old one.\n\nRead what this install actually uses, and set exactly that:\n  kubectl -n %s get configmap %s -o jsonpath='{.data.AGLEDGER_EXTERNAL_URL}'\n  --set config.externalUrl=<the value that prints>\n\nGET /v1/records/{id} on any existing record answers it too: the `iss` of its signed envelope. Choose a new value only if you intend a new issuer and accept that the chain splits at this upgrade." .Release.Namespace (include "agledger.fullname" .)) -}}
+{{- fail (printf "config.externalUrl is not set and nothing else supplies one, and this is an UPGRADE, so this install already has an issuer.\n\nAGLEDGER_EXTERNAL_URL is the issuer (`iss`) signed into every record, receipt and certificate already written. Those rows keep the issuer they were signed with. The database records that issuer, and a pod configured with a DIFFERENT value refuses to start, logging both values.\n\nRead what this install actually uses, and set exactly that:\n  kubectl -n %s get configmap %s -o jsonpath='{.data.AGLEDGER_EXTERNAL_URL}'\n  --set config.externalUrl=<the value that prints>\n(A release with no %s ConfigMap predates it: read %s instead.)\n\nGET /v1/records/{id} on any existing record answers it too: the `iss` of its signed envelope. To change the issuer deliberately, call POST /v1/admin/issuer/change on the running release first, then upgrade with the new value." .Release.Namespace (include "agledger.runtimeConfigMap" .) (include "agledger.runtimeConfigMap" .) (include "agledger.fullname" .)) -}}
 {{- else -}}
-{{- fail (printf "config.externalUrl is not set and nothing else supplies one. It becomes AGLEDGER_EXTERNAL_URL, the issuer (`iss`) signed into every record, receipt and certificate this Server writes, and it is permanent: rows already signed keep the issuer they were signed with, so changing it later splits the chain rather than correcting it. Set the public URL this Server will be reachable at:\n  --set config.externalUrl=https://agledger.example.com\nAn ingress host or a route.host answers it too. For a single node with no domain, say so explicitly:\n  --set config.externalUrl=https://localhost\n\nIf this release ALREADY EXISTS (a GitOps renderer such as Argo CD runs `helm template`, which cannot tell an upgrade from an install), read the issuer it is already signing with and set exactly that, rather than choosing a new one here:\n  kubectl -n %s get configmap %s -o jsonpath='{.data.AGLEDGER_EXTERNAL_URL}'" .Release.Namespace (include "agledger.fullname" .)) -}}
+{{- fail (printf "config.externalUrl is not set and nothing else supplies one. It becomes AGLEDGER_EXTERNAL_URL, the issuer (`iss`) signed into every record, receipt and certificate this Server writes, and the database records it on the first boot: rows already signed keep it, the Server refuses to boot under another value, and moving off it takes the change procedure. Set the public URL this Server will be reachable at:\n  --set config.externalUrl=https://agledger.example.com\nAn ingress host or a route.host answers it too. For a single node with no domain, say so explicitly:\n  --set config.externalUrl=https://localhost\n\nIf this release ALREADY EXISTS (a GitOps renderer such as Argo CD runs `helm template`, which cannot tell an upgrade from an install), read the issuer it is already signing with and set exactly that, rather than choosing a new one here:\n  kubectl -n %s get configmap %s -o jsonpath='{.data.AGLEDGER_EXTERNAL_URL}'" .Release.Namespace (include "agledger.fullname" .)) -}}
 {{- end -}}
 {{- else -}}
 {{- $extUrl = "https://localhost" -}}
@@ -648,14 +938,26 @@ both ways this file can be silently unreadable (bytes ahead of the archive,
 or no archive at all) are invisible at write time and are discovered at restore
 time, which is after the database has been dropped.
 
-Usage: {{- include "agledger.backupPodTemplate" (dict "root" . "component" "backup") }}
+Once the archive is stored it records the backup in system_identity, the
+record the Server reports (GET /v1/admin/system-health `backup`) and WARNs on
+when it is older than BACKUP_MAX_AGE_HOURS on the bundled PostgreSQL. `source`
+names the path in that record: helm_cronjob or helm_pre_upgrade.
+
+Usage: {{- include "agledger.backupPodTemplate" (dict "root" . "component" "backup" "source" "helm_cronjob") }}
 */}}
 {{- define "agledger.backupPodTemplate" -}}
 {{- $root := .root -}}
 {{- $backup := $root.Values.backup | default dict -}}
 {{- $s3 := $backup.s3 | default dict -}}
 {{- $persist := $backup.persistence | default dict -}}
-{{- $keep := $backup.keep | default 7 -}}
+{{- /* Presence, not truthiness: `| default 7` would read 0 as unset. 0, a
+       negative or a non-number would reach `tail -n +$((KEEP + 1))` in the
+       retention sweep, which then lists every archive and deletes the one this
+       run just wrote, so anything but a whole number from 1 is refused here. */}}
+{{- $keep := 7 -}}
+{{- if not (kindIs "invalid" $backup.keep) -}}
+{{- $keep = include "agledger.positiveWholeNumber" (dict "value" $backup.keep "name" "backup.keep" "max" 100000) -}}
+{{- end -}}
 metadata:
   labels:
     {{- include "agledger.selectorLabels" $root | nindent 4 }}
@@ -705,20 +1007,30 @@ spec:
         {{- /* On a role-separated install the runtime role holds DML only, and
                pg_dump needs to read every object it is asked to dump. The owner
                URL is already in the Secret for the migration Job; use it here
-               when it exists. `optional` so the key's absence leaves the
-               variable unset rather than blocking the pod. */}}
+               when it exists. Without it, DATABASE_URL_DIRECT: pg_dump holds
+               one session for the whole dump, which a transaction-mode pooler
+               in DATABASE_URL does not keep. The precedence the migration Job
+               and Compose backup.sh take. `optional` so a key's absence leaves
+               the variable unset rather than blocking the pod. */}}
         - name: DATABASE_URL_MIGRATE
           valueFrom:
             secretKeyRef:
               name: {{ include "agledger.secretName" $root }}
               key: DATABASE_URL_MIGRATE
               optional: true
+        - name: DATABASE_URL_DIRECT
+          valueFrom:
+            secretKeyRef:
+              name: {{ include "agledger.secretName" $root }}
+              key: DATABASE_URL_DIRECT
+              optional: true
       command:
         - /nodejs/bin/node
         - -e
         - |
           const fs = require('node:fs');
-          const source = process.env.DATABASE_URL_MIGRATE || process.env.DATABASE_URL || '';
+          const sourceVar = ['DATABASE_URL_MIGRATE', 'DATABASE_URL_DIRECT', 'DATABASE_URL'].find((name) => process.env[name]) || 'DATABASE_URL';
+          const source = process.env[sourceVar] || '';
           let url = source;
           let ca = process.argv[1] || '';
           // Only the two parameters come out, by string surgery on the query:
@@ -741,7 +1053,7 @@ spec:
             try {
               fs.copyFileSync(ca, '/database-ca/root.pem');
             } catch (err) {
-              console.error('ERROR: the CA ' + ca + ' (sslrootcert in DATABASE_URL, or config.nodeExtraCaCerts) could not be read in the Server image: ' + err.message + '. No backup was taken.');
+              console.error('ERROR: the CA ' + ca + ' (sslrootcert in ' + sourceVar + ', or config.nodeExtraCaCerts) could not be read in the Server image: ' + err.message + '. No backup was taken.');
               console.error('       Name a CA the Server image carries (the AWS RDS / Aurora bundle is /etc/ssl/certs/rds-global-bundle.pem), or mount one there through extraVolumes.');
               process.exit(1);
             }
@@ -766,7 +1078,7 @@ spec:
              carries no pg_dump. pg_dump refuses a server NEWER than itself, so
              this tracks the bundled version and an external Postgres 18 needs
              an 18 client here. */}}
-      image: {{ $backup.image | default ((($root.Values).postgres).bundled).image | default "postgres:18-alpine@sha256:b6972e1115a4ff8eba5d7f7d19184926d1e16d7d1136ae1e1a7ebf286da0f015" }}
+      image: {{ $backup.image | default ((($root.Values).postgres).bundled).image | default "postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71" }}
       imagePullPolicy: {{ $root.Values.image.pullPolicy }}
       securityContext:
         readOnlyRootFilesystem: true
@@ -783,8 +1095,8 @@ spec:
           WORK="/work/${TS}"
           mkdir -p "$WORK"
 
-          # The owner role where the install separates them, the runtime role
-          # otherwise. A DML-only role dumps whatever it can read and pg_dump
+          # The owner role where the install separates them, then the direct
+          # URL behind a pooler, then the runtime role. A DML-only role dumps whatever it can read and pg_dump
           # errors on the rest, which fails the Job rather than keeping a
           # partial archive, but the right answer is to connect as the role
           # that can read all of it.
@@ -809,7 +1121,7 @@ spec:
           case "$CREATED_AT" in
             [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) : ;;
             *) echo "ERROR: psql could not connect to the database, or it did not answer the clock query; its message is above. No backup was kept."
-               echo "       On an external database with sslmode=verify-ca or verify-full, name the CA the Server verifies it with: sslrootcert in DATABASE_URL, or config.nodeExtraCaCerts. This Job reads the same file out of the Server's image."
+               echo "       On an external database with sslmode=verify-ca or verify-full, name the CA the Server verifies it with: sslrootcert in the URL this Job dumps through (DATABASE_URL_MIGRATE, else DATABASE_URL_DIRECT, else DATABASE_URL), or config.nodeExtraCaCerts. This Job reads the same file out of the Server's image."
                rm -rf "$WORK"
                exit 1 ;;
           esac
@@ -903,6 +1215,33 @@ spec:
             rm -f "$old"
           done
           {{- end }}
+
+          # Recorded only now, with the archive stored (and, with S3, uploaded:
+          # a failed upload has already ended the Job under -e).
+          # GET /v1/admin/system-health and
+          # agledger_backup_last_completed_timestamp_seconds read this record,
+          # and on the bundled PostgreSQL the Server WARNs while it is older
+          # than BACKUP_MAX_AGE_HOURS. An archive that is not there, or empty,
+          # is not a backup: the Job fails and records nothing. A write that
+          # fails leaves the Job successful, since the backup is complete, and
+          # says so: the Server keeps reporting the previous backup until a
+          # later run records itself. -q keeps psql's command tag off stdout,
+          # which then holds the RETURNING value alone; its errors go to a file
+          # and are shown, never matched.
+          if [ ! -s "$TARBALL" ]; then
+            echo "ERROR: ${TARBALL} is missing or empty after the run, so no backup was kept and none is recorded."
+            exit 1
+          fi
+          BYTES=$(wc -c < "$TARBALL" | tr -d '[:space:]')
+          case "$BYTES" in ''|*[!0-9]*) BYTES=NULL ;; esac
+          RECORDED=$(psql -d "$DB" -q -v ON_ERROR_STOP=1 -Atc "UPDATE system_identity SET last_backup_completed_at = now(), last_backup_started_at = '${CREATED_AT}'::timestamptz, last_backup_bytes = ${BYTES}, last_backup_source = '{{ .source }}' WHERE id = 1 RETURNING 'recorded'" 2>/work/record.err) || true
+          if [ "$RECORDED" = recorded ]; then
+            echo "Recorded this backup in the database (GET /v1/admin/system-health reports it as backup.lastCompletedAt)."
+          else
+            echo "WARN: the backup is complete, but the database did not record it: $(cat /work/record.err 2>/dev/null | head -c 300 | tr '\n' ' ')$(printf '%s' "$RECORDED" | head -c 100 | tr '\n' ' ')"
+            echo "      The Server keeps reporting the previous backup as the last one until a later run records itself."
+          fi
+          rm -f /work/record.err
       {{- if $s3.enabled }}
       envFrom:
         {{- /* Credentials for the upload. On EKS with IRSA, or any cluster with
@@ -1101,7 +1440,7 @@ change to that Secret is the operator's job, and values.yaml says so.
 
 {{/*
 This Server's AGLEDGER_INSTANCE_ID: the prefix every external anchor key is
-written under (`vault-anchors/<id>/`) and, with federation on, the identity
+written under (`vault-anchors/<id>/`, `scitt-anchors/<id>/`) and, with federation on, the identity
 peers store. Two releases on one id and one bucket read each other's anchors.
 
 In order:
@@ -1128,7 +1467,13 @@ manages the Secret usually renders the chart too).
 {{- if $pinned -}}
 {{- $pinned -}}
 {{- else -}}
-{{- $existing := (lookup "v1" "ConfigMap" .Release.Namespace (include "agledger.fullname" .)) | default dict -}}
+{{- /* The id the running pods carry: the runtime copy's, or the hook copy's
+       on a release that has none (an upgrade from before it, or a reinstall
+       after helm uninstall, which leaves only the hook copy). */ -}}
+{{- $existing := (lookup "v1" "ConfigMap" .Release.Namespace (include "agledger.runtimeConfigMap" .)) | default dict -}}
+{{- if not $existing -}}
+{{- $existing = (lookup "v1" "ConfigMap" .Release.Namespace (include "agledger.fullname" .)) | default dict -}}
+{{- end -}}
 {{- $stored := (get ($existing.data | default dict) "AGLEDGER_INSTANCE_ID") | default "" -}}
 {{- if $stored -}}
 {{- $stored -}}

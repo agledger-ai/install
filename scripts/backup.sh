@@ -6,6 +6,9 @@ set -euo pipefail
 # =============================================================================
 # Creates a timestamped backup of PostgreSQL (custom format).
 # Works with both bundled PostgreSQL and external databases (Aurora, RDS, etc.).
+# On an external database it dumps through the first of DATABASE_URL_MIGRATE,
+# DATABASE_URL_DIRECT and DATABASE_URL that is set, so a transaction-mode
+# pooler in DATABASE_URL is bypassed whenever the direct string is given.
 #
 # Usage:
 #   ./scripts/backup.sh                   # Keep last 7 backups (default)
@@ -109,10 +112,14 @@ log "Backing up PostgreSQL..."
 BACKUP_CLOCK_SQL="SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
 
 if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
-  log "Using external DATABASE_URL for pg_dump."
+  # The dump holds one session for its whole run, so it takes the first of
+  # DATABASE_URL_MIGRATE, DATABASE_URL_DIRECT and DATABASE_URL, never the
+  # transaction-mode pooler DATABASE_URL may name; see session_database_url_var.
+  DUMP_URL_VAR="$(session_database_url_var)"
+  log "Using external ${DUMP_URL_VAR} for pg_dump."
   # Credentials move into the environment, never argv, and the client version
   # is reconciled with the server's before the dump runs.
-  pg_env_from_url "${DATABASE_URL}" || die "DATABASE_URL is not a postgres:// URL."
+  pg_env_from_url "${!DUMP_URL_VAR}" || die "${DUMP_URL_VAR} is not a postgres:// URL."
   # A verified connection needs the CA the Server verifies with; see the
   # function for where it is found.
   pg_env_root_cert
@@ -126,7 +133,7 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
     # connection that never opened rather than a clock that would not read.
     if grep -qiE 'certificate verify failed|unable to get local issuer|self-signed certificate|does not match host name|root certificate file' <<< "${CLOCK_ERR}"; then
       CA_USED="${PGSSLROOTCERT:-~/.postgresql/root.crt, the libpq default}"
-      die "Could not connect to the database: its TLS certificate does not verify against the CA this run used (${CA_USED}, sslmode=${PGSSLMODE:-?}). Name the CA that signed the database's certificate with sslrootcert=<host path> in DATABASE_URL, or NODE_EXTRA_CA_CERTS. No backup was kept."
+      die "Could not connect to the database: its TLS certificate does not verify against the CA this run used (${CA_USED}, sslmode=${PGSSLMODE:-?}). Name the CA that signed the database's certificate with sslrootcert=<host path> in ${DUMP_URL_VAR:-DATABASE_URL}, or NODE_EXTRA_CA_CERTS. No backup was kept."
     elif [[ -n "${CLOCK_ERR//[[:space:]]/}" ]]; then
       die "The database answered SELECT now() with an error (on the line above), so the backup could not start. No backup was kept."
     fi
@@ -252,6 +259,31 @@ TARBALL_SIZE=$(du -sh "${TARBALL}" | cut -f1)
 
 # Remove the uncompressed backup directory
 rm -rf "${BACKUP_PATH}"
+
+# --- Record the backup where the Server reads it ---
+#
+# Only here, once the archive is written: GET /v1/admin/system-health and
+# agledger_backup_last_completed_timestamp_seconds read this record, and on the
+# bundled PostgreSQL the Server WARNs while it is older than
+# BACKUP_MAX_AGE_HOURS. A write that fails does not fail the backup, which is
+# complete; it is reported, because until a later write lands the Server keeps
+# reporting the backup before this one.
+TARBALL_BYTES="$(wc -c < "${TARBALL}" | tr -d '[:space:]')"
+RECORD_SQL="$(backup_record_sql "${BACKUP_CREATED_AT}" "${TARBALL_BYTES}" compose)"
+RECORD_ERR_FILE="$(mktemp)"
+if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
+  RECORD_OUT="$(pg_client_run psql "${BACKUP_RECORD_PSQL_FLAGS[@]}" "${RECORD_SQL}" 2>"${RECORD_ERR_FILE}")" || true
+else
+  RECORD_OUT="$("${COMPOSE[@]}" exec -T postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" "${BACKUP_RECORD_PSQL_FLAGS[@]}" "${RECORD_SQL}" 2>"${RECORD_ERR_FILE}")" || true
+fi
+if backup_record_written "${RECORD_OUT}"; then
+  log "Recorded this backup in the database (GET /v1/admin/system-health reports it as backup.lastCompletedAt)."
+else
+  log "WARN: the backup is complete, but the database did not record it: $(head -c 300 "${RECORD_ERR_FILE}" | tr '\n' ' ')$(head -c 100 <<< "${RECORD_OUT}" | tr '\n' ' ')"
+  log "      The Server keeps reporting the previous backup as the last one until a later run records itself."
+  log "      A database on a release older than the one that reads this record has no column for it."
+fi
+rm -f "${RECORD_ERR_FILE}"
 
 # --- Cleanup old backups ---
 

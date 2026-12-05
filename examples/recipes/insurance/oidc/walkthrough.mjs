@@ -82,8 +82,9 @@ step('3. negative: one token, one exchange');
 {
   const jwt = await idpToken('claims-adjuster', secret('ADJUSTER_SECRET'));
   const sub = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString()).sub;
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const body = JSON.stringify({ oidcToken: jwt, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: publicKey.export({ format: 'jwk' }).x },
+  const { publicKey, privateKey } = generateKeyPairSync('ml-dsa-87');
+  const { kty, alg, pub } = publicKey.export({ format: 'jwk' });
+  const body = JSON.stringify({ oidcToken: jwt, publicKeyJwk: { kty, alg, pub },
     proofOfPossession: sign(null, Buffer.from(`agledger.oidc.cert.v1\n${sub}`), privateKey).toString('base64') });
   const post = () => fetch(`${BASE}/v1/auth/oidc/cert`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
   const first = await post(); const second = await post(); const sb = await second.json();

@@ -16,7 +16,7 @@
 # `appliesTo` names which door the anchor serves, and the entries below are one
 # per door:
 #   agent     the cert exchange, POST /v1/auth/oidc/cert
-#   admin     the /v1/admin/* bearer
+#   admin     the admin SSO bearer (/v1/admin/* and the /v1 governance routes)
 #   principal the AGLedger-On-Behalf-Of delegation header
 #   any       all three; this is the default when the key is omitted
 #
@@ -34,7 +34,8 @@
 # still applies.
 
 trusted_issuers:
-  # --- Admin SSO (Mode 1): the operator's own IdP bearer on /v1/admin/*.
+  # --- Admin SSO (Mode 1): the operator's own IdP bearer, on /v1/admin/* and
+  # the /v1 governance routes an admin key works on.
   # No orgId, so this is a global anchor: it serves the cross-org `platform`
   # role, and a Server running a single Org binds `admin` bearers through it
   # too. Register a second entry with an explicit orgId when you want admin

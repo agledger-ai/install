@@ -1,5 +1,6 @@
 {{- include "agledger.validateValues" . -}}
-{{- if .Values.pdb.enabled }}
+{{- /* Rendered only when the API runs more than one pod: see agledger.pdbRenders. */}}
+{{- if include "agledger.pdbRenders" (list .Values.pdb (include "agledger.replicaFloor" (list . "api"))) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
