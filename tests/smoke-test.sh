@@ -230,8 +230,10 @@ else
     if [[ -n "${ORG_ID:-}" ]]; then
 
         # Step 2: Create an agent via admin API (performer for the record).
-        # `orgId` is required; `displayName` is the canonical field.
-        api POST "/v1/admin/agents" "{\"orgId\":\"${ORG_ID}\",\"displayName\":\"Smoke Test Agent\"}"
+        # `orgId` is required; `displayName` is the canonical field, unique per
+        # Org, so it carries the run: a second run on one Server is a new agent.
+        AGENT_NAME="Smoke Test Agent $(date -u +%Y%m%dT%H%M%SZ)-$$"
+        api POST "/v1/admin/agents" "{\"orgId\":\"${ORG_ID}\",\"displayName\":\"${AGENT_NAME}\"}"
         if [[ "$HTTP_CODE" =~ ^(200|201)$ ]]; then
             AGENT_ID=$(echo "$API_BODY" | jq -r '.id // empty' 2>/dev/null || true)
             if [[ -n "$AGENT_ID" ]]; then

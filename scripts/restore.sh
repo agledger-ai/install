@@ -844,6 +844,12 @@ else
     fi
     refuse_untouched
   fi
+  if ! image_takes_compose_node_argv "${TARGET_REF}"; then
+    log ""
+    compose_node_argv_refusal "${BACKUP_VERSION}" log \
+      "re-run with --keep-version to restore the data onto ${SERVING_VERSION}, which re-applies its migrations over this dump."
+    refuse_untouched
+  fi
 fi
 
 # The image the install runs now, which every one-off container above the

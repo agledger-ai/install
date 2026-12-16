@@ -184,7 +184,7 @@ The chart runs three more images, each with its own override. `postgres.bundled.
   --db postgresql://user:pass@db.internal/agledger \
   --set postgres.bundled.image=registry.internal.example.com/postgres:18-alpine \
   --set backup.image=registry.internal.example.com/postgres:18-alpine \
-  --set tests.image=registry.internal.example.com/curl:8.23.0
+  --set tests.image=registry.internal.example.com/curl:8.24.0
 ```
 
 It says on every such run that it verified nothing, and it refuses outright under `AGLEDGER_REQUIRE_VERIFY=true`: the release signatures are OCI referrers on Docker Hub, and a chart `helm pull` wrote to a `.tgz` carries none of them. Verify the image with `verify-release.sh` as above, before or after.

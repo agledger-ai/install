@@ -41,7 +41,7 @@ services:
     # migrate.extraEnv reaches its equivalent with nothing in the way.
     # migrate.js only reads the filesystem (its own migrations directory), so
     # --allow-fs-read=* is the whole grant it needs.
-    command: ['--permission', '--allow-fs-read=*', 'dist/src/db/migrate.js']
+    command: ['--permission', '--allow-fs-read=*', '--allow-net', 'dist/src/db/migrate.js']
     restart: 'no'
     # The Docker default is a set of 14 capabilities every container gets whether
     # it uses them or not, CAP_CHOWN, CAP_SETUID, CAP_MKNOD and CAP_NET_RAW among
@@ -168,7 +168,7 @@ services:
     # over a service that is serving. Docker's restart policy acts on exit and
     # not on health, so nothing restarts it: it just stays unhealthy.
     healthcheck:
-      test: ['CMD', '/nodejs/bin/node', '--permission', '--allow-fs-read=*', '-e', "fetch('http://localhost:3000/health/ready').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
+      test: ['CMD', '/nodejs/bin/node', '--permission', '--allow-fs-read=*', '--allow-net', '-e', "fetch('http://localhost:3000/health/ready').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
       start_period: 20s
@@ -184,16 +184,16 @@ services:
     security_opt: ['no-new-privileges:true']
     # See agledger-api above: 25s drain budget needs more than Docker's 10s default.
     stop_grace_period: 60s
-    # The worker overrides the image CMD, so it must carry the Node 24
+    # The worker overrides the image CMD, so it must carry the Node
     # Permission Model flags itself (the API inherits them from the Dockerfile
     # CMD). Same profile: deny writes + child-process/worker/addons/wasi/
-    # inspector; network is ungated. File SIEM sink → add
+    # inspector; the network is granted whole (--allow-net). File SIEM sink → add
     # --allow-fs-write=/var/log/agledger HERE, and only here: the worker is the
     # process that drains the SIEM cursor to the push sinks, so it is the only
     # one that writes SIEM_FILE_PATH. The API serves the pull channel,
     # GET /v1/siem/stream, and touches no file. Scaling this service past one
     # replica splits the file between the containers; use the HTTP sink there.
-    command: ['--permission', '--allow-fs-read=*', 'dist/src/worker.js']
+    command: ['--permission', '--allow-fs-read=*', '--allow-net', 'dist/src/worker.js']
     # No `ports:` mapping on purpose. The worker's health endpoint is reached
     # in-container by the healthcheck below, so publishing it to the host buys
     # nothing and a fixed host port makes `--scale agledger-worker=N` fail on a
@@ -219,7 +219,7 @@ services:
     # The same permission flags as the API's probe, for the reason given there.
     # This is the service the SIEM file-sink recipe names.
     healthcheck:
-      test: ['CMD', '/nodejs/bin/node', '--permission', '--allow-fs-read=*', '-e', "fetch('http://localhost:3001/health/ready').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
+      test: ['CMD', '/nodejs/bin/node', '--permission', '--allow-fs-read=*', '--allow-net', '-e', "fetch('http://localhost:3001/health/ready').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
       start_period: 20s
@@ -228,7 +228,7 @@ services:
   # --- Monitoring (optional, enable with --profile monitoring) ---
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.166.0
+    image: otel/opentelemetry-collector-contrib:0.167.0
     profiles: [monitoring]
     # Same restart policy the app services carry in docker-compose.prod.yml. The
     # app is configured to export at this collector permanently, so a collector
@@ -291,7 +291,7 @@ services:
       retries: 3
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.17.0
     profiles: [monitoring]
     restart: unless-stopped
     command:
@@ -348,7 +348,7 @@ services:
       retries: 3
 
   grafana:
-    image: grafana/grafana:13.3.2
+    image: grafana/grafana:13.4.0
     profiles: [monitoring]
     restart: unless-stopped
     environment:

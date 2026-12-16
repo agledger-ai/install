@@ -3834,3 +3834,32 @@ verify_sibling_reachability() {
   error "before the default DROP policy. If not, file an issue at https://github.com/agledger-ai/install/issues"
   fatal "Aborting before migrations would hang on a TCP timeout."
 }
+
+# Whether an image can run the node argv in this checkout's compose files.
+# Install, upgrade and restore pair whichever image they are given with the
+# compose files on disk, and those carry `--allow-net`, a flag Node 26 needs
+# under `--permission` and Node 24 rejects ("bad option", exit 9). An older
+# release's image, reached by `install.sh --version`, `upgrade.sh --version` or
+# a restore that returns to the backup's version, would leave migrate and the
+# worker unable to start, so the scripts ask the image before anything stops.
+# Returns 0 when the argv runs, and also when the image is not in the local
+# store (nothing can be asked; the caller's own pull handling reports that).
+image_takes_compose_node_argv() {
+  local ref="$1"
+  docker image inspect "$ref" >/dev/null 2>&1 || return 0
+  docker run --rm --pull never --network none --entrypoint /nodejs/bin/node "$ref" \
+    --permission '--allow-fs-read=*' --allow-net -e 0 >/dev/null 2>&1
+}
+
+# What to say when image_takes_compose_node_argv refuses. $1 is the release
+# the run was asked for, $2 the logging function to print with, $3 the other
+# way forward, which differs by script.
+compose_node_argv_refusal() {
+  local version="$1" say="$2" other="$3"
+  "$say" "${version} runs an older Node than the compose files in this checkout are written for:"
+  "$say" "  they pass --allow-net, which that release's Node refuses, so its migrate and worker"
+  "$say" "  containers would not start. Nothing has been stopped or changed. Two ways forward:"
+  "$say" "  - run the same command from that release's install files: git checkout v${version}"
+  "$say" "    (git checkout main returns here afterwards); or"
+  "$say" "  - ${other}"
+}

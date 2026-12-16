@@ -605,6 +605,10 @@ case $VERIFY_STATUS in
     ;;
   *) fatal "Image signature verification failed, aborting upgrade before running an unverified image." ;;
 esac
+if ! image_takes_compose_node_argv "${AGLEDGER_IMAGE}:${TARGET_VERSION}"; then
+  compose_node_argv_refusal "${TARGET_VERSION}" error "stay on the release this install runs now."
+  exit 1
+fi
 # The verified digest for the rest of this upgrade, carried in a variable and
 # handed to each command that has to run the target image, rather than written
 # to .env.

@@ -698,6 +698,10 @@ case $VERIFY_STATUS in
     ;;
   *) fatal "Image signature verification failed, aborting before running an unverified image." ;;
 esac
+if ! image_takes_compose_node_argv "${AGLEDGER_IMAGE}:${AGLEDGER_VERSION}"; then
+  compose_node_argv_refusal "${AGLEDGER_VERSION}" error "install a release these compose files are written for (this checkout's own, without --version)."
+  exit 1
+fi
 AGLEDGER_IMAGE_PIN=""
 if [[ -n "${RESOLVED_DIGEST:-}" ]]; then
   AGLEDGER_IMAGE_PIN="${AGLEDGER_IMAGE}@${RESOLVED_DIGEST}"

@@ -146,6 +146,20 @@ spec:
       ports:
         - port: 3000
           protocol: TCP
+    # The chart's own `helm test` pod, in this release's namespace. A rule of
+    # its own: with ingressFrom and ingressCIDRs both empty the `from` above is
+    # empty, which admits every source, and a peer added to it would end that.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "agledger.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: test-connection
+      ports:
+        - port: 3000
+          protocol: TCP
   egress:
     # DNS
     - to:

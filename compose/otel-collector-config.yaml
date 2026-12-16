@@ -47,10 +47,8 @@ processors:
   # carry the boundaries the code declares, in the unit the metric name states.
   filter/drop-app-prometheus-namespace:
     metrics:
-      exclude:
-        match_type: regexp
-        metric_names:
-          - '^agledger_.*'
+      metric:
+        - 'IsMatch(name, "^agledger_.*")'
 
 service:
   pipelines:

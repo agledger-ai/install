@@ -4,6 +4,7 @@ metadata:
   name: {{ include "agledger.fullname" . }}-test-connection
   labels:
     {{- include "agledger.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test-connection
   annotations:
     "helm.sh/hook": test
 spec:
@@ -11,10 +12,12 @@ spec:
   automountServiceAccountToken: false
   containers:
     - name: curl
-      image: {{ dig "image" "curlimages/curl:8.23.0" (.Values.tests | default dict) | quote }}
+      image: {{ dig "image" "curlimages/curl:8.24.0" (.Values.tests | default dict) | quote }}
       command:
         - sh
         - -c
+        # The retries cover the moment between the pod starting and the CNI
+        # admitting its address under the API's NetworkPolicy.
         - |
-          curl --fail --silent --show-error --max-time 10 http://{{ include "agledger.fullname" . }}/health &&
-          curl --fail --silent --show-error --max-time 10 http://{{ include "agledger.fullname" . }}/health/ready
+          curl --fail --silent --show-error --max-time 10 --retry 5 --retry-delay 2 --retry-connrefused http://{{ include "agledger.fullname" . }}/health &&
+          curl --fail --silent --show-error --max-time 10 --retry 5 --retry-delay 2 --retry-connrefused http://{{ include "agledger.fullname" . }}/health/ready

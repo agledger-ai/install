@@ -692,8 +692,8 @@ differ in emphasis, and neither may be unsafe on its own.
 {{- end -}}
 
 {{/*
-Node 24 Permission Model argv prefix. Emits a comma-terminated list of quoted
-node argv entries (`"--permission", "--allow-fs-read=*", ...`) to prepend before
+Node Permission Model argv prefix. Emits a comma-terminated list of quoted
+node argv entries (`"--permission", "--allow-fs-read=*", "--allow-net", ...`) to prepend before
 the entry script in a container command/args array. Empty when
 `permission.enabled` is false. `permission.extraAllowArgs` widens the sandbox
 (e.g. `--allow-fs-write=/var/log/agledger` for the file SIEM sink).
@@ -701,7 +701,7 @@ the entry script in a container command/args array. Empty when
 {{- define "agledger.permissionArgs" -}}
 {{- include "agledger.validateValues" . -}}
 {{- if .Values.permission.enabled -}}
-"--permission", "--allow-fs-read=*", {{ range .Values.permission.extraAllowArgs }}{{ . | quote }}, {{ end }}
+"--permission", "--allow-fs-read=*", "--allow-net", {{ range .Values.permission.extraAllowArgs }}{{ . | quote }}, {{ end }}
 {{- end -}}
 {{- end -}}
 
@@ -1078,7 +1078,7 @@ spec:
              carries no pg_dump. pg_dump refuses a server NEWER than itself, so
              this tracks the bundled version and an external Postgres 18 needs
              an 18 client here. */}}
-      image: {{ $backup.image | default ((($root.Values).postgres).bundled).image | default "postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71" }}
+      image: {{ $backup.image | default ((($root.Values).postgres).bundled).image | default "postgres:18-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d" }}
       imagePullPolicy: {{ $root.Values.image.pullPolicy }}
       securityContext:
         readOnlyRootFilesystem: true

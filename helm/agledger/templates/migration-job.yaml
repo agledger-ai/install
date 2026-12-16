@@ -77,7 +77,7 @@
         - name: migrate
           image: {{ include "agledger.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # Node 24 Permission Model hardening, the same prefix the api and
+          # Node Permission Model hardening, the same prefix the api and
           # worker containers carry (see values.yaml `permission`). Not only
           # the sandbox: NODE_OPTIONS reaches every node process in a
           # container, Node refuses `--allow-fs-write` from a process not

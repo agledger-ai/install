@@ -280,6 +280,16 @@ target-type ip connects from VPC addresses, not from a pod; give it the load bal
   - pods {{ toJson ((.podSelector) | default dict) }} in namespaces {{ toJson ((.namespaceSelector) | default dict) }}
 {{- end }}
 {{- end }}
+{{- if and (not (include "agledger.bundledPostgres" .)) (not (regexMatch "\"port\":\"?5432\\b" (toJson .Values.networkPolicy.extraEgress))) }}
+
+  On EKS with the VPC CNI's network policy support on, a database on a private
+  address (RDS or Aurora in the VPC) also needs its subnet CIDRs, on its port,
+  under networkPolicy.extraEgress. That CNI applies the private ranges the
+  policy's 443 rule excepts to the database port too. Without the entry
+  the preflight and migration Jobs succeed, and then the api and worker
+  crash-loop on "Connection terminated due to connection timeout". values.yaml
+  has an example.
+{{- end }}
 {{- end }}
 
 Documentation: https://agledger.ai/docs
