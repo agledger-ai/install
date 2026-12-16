@@ -485,14 +485,14 @@ Commands: `bootstrap install upgrade status health key logs tunnel shell uninsta
 
 ## Upgrading
 
-Refresh the install scripts first, then upgrade (if `git pull` stops with "divergent branches", see the 2026-11-05 note at the top of `CHANGELOG.md`):
+Check out the release you are moving to, then upgrade. The Compose files and the image have to be the same release: files from an earlier one may not start a newer image.
 
 ```bash
-git pull
+git fetch --tags && git checkout v<version>
 ./scripts/upgrade.sh <version>
 ```
 
-`upgrade.sh` never updates itself, only the image, and a release's `.env` reconcile steps ship in the new script: minting the `METRICS_AUTH_TOKEN` that the production default for `/metrics` requires, when `.env` has none, is one of them. Running an older copy skips them. If you already upgraded with one, `git pull` and re-run `upgrade.sh` against the version you are on: it reconciles `.env`, prints the `docker compose up -d` that makes the repairs live, and stops without pulling, backing up or restarting anything. `restore.sh` performs the same reconcile before it starts the stack, so a DR restore onto a host whose `compose/.env` lacks those repairs does not bring up a Server missing them.
+`upgrade.sh` never updates itself, only the image, and a release's `.env` reconcile steps ship in the new script: minting the `METRICS_AUTH_TOKEN` that the production default for `/metrics` requires, when `.env` has none, is one of them. Running an older copy skips them. If you already upgraded with one, check out the tag of the version you are on and re-run `upgrade.sh` against it: it reconciles `.env`, prints the `docker compose up -d` that makes the repairs live, and stops without pulling, backing up or restarting anything. `restore.sh` performs the same reconcile before it starts the stack, so a DR restore onto a host whose `compose/.env` lacks those repairs does not bring up a Server missing them.
 
 "Already on that version" means the stack is serving it. If `.env` names the target and the API is not answering `/health`, the run treats it as an interrupted upgrade rather than a no-op: it re-attempts the restart and leaves the rollback marker holding the version the first attempt recorded.
 
