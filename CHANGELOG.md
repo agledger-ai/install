@@ -4,6 +4,32 @@ This changelog tracks changes to the AGLedger installer (this repository) and, f
 
 Releases here are tagged to match the AGLedger server version they ship against.
 
+## v4.1.0 - 2026-12-16
+
+Scripts, Compose files, and Helm chart synced to AGLedger server v4.1.0.
+
+The image runs on Node 26 (Red Hat `ubi10/nodejs-26-minimal`). Under `--permission`, Node 26 denies the network unless `--allow-net` is passed, so the image, the Compose files and the chart now pass it. A command or healthcheck override of your own that passes `--permission` needs `--allow-net` added. Use this release's install files with this release's image: the 4.0.0 files do not start it, and these files do not start an earlier release. `install.sh --version`, `upgrade.sh --version` and a restore that returns to an earlier release ask the target image first, and refuse before anything stops. Each process prints one `ExperimentalWarning` about the flag at start; it is expected.
+
+The API NetworkPolicy admits the chart's `helm test` pod, which failed on a cluster whose CNI enforces NetworkPolicy. On Amazon EKS with network policy support on, a database on a private address needs an entry under `networkPolicy.extraEgress`; the install notes and `values.yaml` show it. `vault-dump.sh` prints a verifier command pinned to the major version that can read the chain. `smoke-test.sh` can run more than once against one Server.
+
+The Compose monitoring profile runs Grafana 13.4.0, Prometheus v3.17.0 and `otel/opentelemetry-collector-contrib` 0.167.0. That collector no longer accepts the filter processor's `exclude` block; a collector config of your own needs the same edit the bundled one has. The bundled PostgreSQL pin is a rebuild of 18.7.
+
+Server changes in v4.1.0:
+
+No routes are added or removed, and there is no database migration.
+
+Webhooks: each delivery is settled as it finishes and the next is fetched at once, so one slow endpoint no longer holds up the other subscriptions. When a subscription is paused, deactivated or has an open circuit breaker, its due deliveries move to its dead-letter queue together. Retries still waiting out their delay stay queued.
+
+Requests: a JSON body that is not valid UTF-8 answers 400 `INVALID_JSON_BODY`, and a charset other than UTF-8 or a compressed body answers 415 `UNSUPPORTED_BODY_ENCODING`; the unreadable bytes used to be replaced. A body that stalls past the deadline answers 408 `REQUEST_BODY_TIMEOUT` instead of 503.
+
+Records: the creation entry of a record with a completion phase signs `deadline`, `gateMode`, `maxSubmissions`, `maxRevisions`, `tolerance` and `enforcementOverrides`, with an explicit null where there is no limit. `GET /v1/records` with a guessed assignee parameter or an unknown status names `?actionable=true`.
+
+OpenAPI: `requestBody.required` is false on the 22 operations that run without a body, 408, 413 and 415 are declared on the operations that take one, and a `typescript-fetch` client generated from the document compiles.
+
+AWS Marketplace: a replica whose license check is refused because another replica holds the entitlement takes up that replica's answer. The Marketplace image is `linux/amd64` only.
+
+Security updates: Fastify 5.12.9, undici 8.14.1, pg-boss 12.42.1 and qs 6.17.2. A stored pg-boss background migration that matches none of the installed release is refused and counted under `backgroundMigrations` on the system health routes.
+
 ## v4.0.0 - 2026-12-04
 
 Scripts, Compose files, and Helm chart synced to AGLedger server v4.0.0.
