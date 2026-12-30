@@ -4,6 +4,40 @@ This changelog tracks changes to the AGLedger installer (this repository) and, f
 
 Releases here are tagged to match the AGLedger server version they ship against.
 
+## v4.2.0 - 2026-12-30
+
+Scripts, Compose files, and Helm chart synced to AGLedger server v4.2.0.
+
+`install.sh`, `upgrade.sh`, `restore.sh` and `helm-install.sh` say where the install stands after TERM, HUP or Ctrl-C, and a re-run after a stop at any step carries on from there. `backup.sh` never leaves a truncated archive under its name. `helm-install.sh` generates no secret over one the cluster already holds: against a release whose Secret lost its vault key it stops and prints the way back. `upgrade.sh` at the current version no longer answers "Nothing to do" over a worker that is stopped or runs another image.
+
+`restore.sh` reads revocations through `DATABASE_URL_MIGRATE` when it is set, and its privilege refusal names that variable. A restore stopped during the load leaves the revocations it read beside the archives; the next run on the same archive replays them. An external-database restore needs `psql` on the host.
+
+Preflight fails a vault signing key the key registry does not hold. A database migration is added (`006`), and the previous release runs against the new schema, so a rollback within 4.x needs no restore. The README says what a rollback past permits does to the gate and to older client libraries.
+
+`examples/` gains four gateway examples for the gate check (Envoy, Traefik, NGINX, Caddy) with one walkthrough, `GATE.md`, and a conformance script. The ten recipes register their types through one shared script, and their setup scripts finish an interrupted run and keep what an operator set. The chart's NetworkPolicy names the private ranges on the database port.
+
+Server changes in v4.2.0:
+
+No routes are removed.
+
+Permits: a Type that declares an `approval` block is a permit Type. A permit is a request for approval of one action, created with `POST /v1/records` and decided with the new `POST /v1/records/{id}/approve`, `/deny`, `/revoke` and `/redeem`; `GET /v1/records/{id}/permit-evidence` serves the signed entries. Approvers are keys holding `permits:approve`, a requester cannot approve its own request, and an approver can decide over A2A.
+
+Gate check: `POST /v1/gate/check/{requestPath}` and the forward-auth entries `GET /v1/gate/forward-auth` and `/basic` answer a gateway's question before it forwards a request, under the policy read and written at `GET` and `PUT /v1/admin/gate/policy` or declared in the provisioning directory. A refused policy fails closed. The check refuses a credential in the query, a caller named twice, and a path an upstream could read differently.
+
+Requests: a body member named `__proto__`, a NUL or a lone surrogate answers 400 naming the field. A UUID names one row in any letter case. `POST /v1/admin/agents` refuses a `displayName` with surrounding whitespace, a control character or a zero-width space, and a name in use answers 409 with the agent that holds it.
+
+Records: a bulk create and an admin import share one schema-validation budget across their items; an item past it is refused by name and the earlier ones stand. A record response always carries `supersedesRecordId` and `supersededByCount`. A create, a dispute and a deadline are each decided, dated and answered by one database instant. The parent, root and dispute-status filters reach records projected from a federation peer.
+
+Schemas: `GET /v1/schemas/{type}/template` carries the source's `defaultGateMode`. A gate expression reads the parent record only as `parent.<field>`.
+
+Federation: the sender verifies a peer's acknowledgement signature before it reads the answer, and a leg whose acknowledgement does not verify reads `lastErrorReason: ack_signature_invalid`. A leg keeps 1000 characters of its last error.
+
+Identity: `PATCH /v1/admin/trusted-issuers/{id}` takes `subjectAllowlistAdd` and `subjectAllowlistRemove`. An ephemeral cert is valid from 30 seconds before its mint.
+
+OpenAPI: every operation carries one tag.
+
+Dependency updates: Fastify 5.12.10 and `@fastify/rate-limit` 11.3.1.
+
 ## v4.1.0 - 2026-12-16
 
 Scripts, Compose files, and Helm chart synced to AGLedger server v4.1.0.
