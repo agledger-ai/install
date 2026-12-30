@@ -19,7 +19,7 @@ authorization-code flow works the same way.
 | File | What it is |
 |------|------------|
 | `idp/realm-calder.json` | A Keycloak realm with one public client (`calder-qa-desk`: authorization code, PKCE required, no client secret, no password grant) and two people: the signer (`qa.release`) and a colleague who is not one (`lab.analyst`). Their passwords are `${...}` placeholders Keycloak fills from the environment at import. |
-| `setup.sh` | The operator half. Reads the signer's subject from the IdP's directory, registers the realm as a trusted issuer that admits that subject alone, creates the signer's agent bound by `(iss, sub)`, and creates the proposer and the checker with an API key each. Mints no key for the signer. Writes `oidc.env`. Safe to re-run. |
+| `setup.sh` | The operator half. Reads the signer's subject from the IdP's directory, registers the realm as a trusted issuer that admits that subject alone, creates the signer's agent bound by `(iss, sub)`, and creates the proposer and the checker with an API key each. Mints no key for the signer. Writes `oidc.env`. Safe to re-run: on an issuer that is already registered it adds the signer to `subjectAllowlist` if they are missing and leaves every other subject and setting alone. |
 | `walkthrough.mjs` | The run, on the published `@agledger/sdk`: one release signed by the person, a colleague refused a cert, two releases rendered in the person's name with an admin key, the cross-record check, offline verification, and the signed release's readable copy. |
 | `package.json` | Pins the SDK version this was run against. |
 

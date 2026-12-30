@@ -80,6 +80,12 @@
           podSelector: {}
           {{- end }}
 {{- end }}
+{{- /* The ranges the 443 rule excepts. The external database rule lists each of
+       them beside 0.0.0.0/0, which already covers them: the EKS VPC CNI denies
+       an excepted range on every port unless an allow entry names a range at
+       least as specific, so with 0.0.0.0/0 alone it refuses a database on a
+       private address. */}}
+{{- $exceptedRanges := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "169.254.0.0/16" }}
 {{- if .Values.networkPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -183,6 +189,12 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
+        # Inside 0.0.0.0/0, and listed because a CNI that applies the 443
+        # rule's `except` to every port needs an entry at least as specific.
+        {{- range $exceptedRanges }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
       ports:
         - port: 5432
           protocol: TCP
@@ -192,10 +204,9 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 169.254.0.0/16
+              {{- range $exceptedRanges }}
+              - {{ . }}
+              {{- end }}
       ports:
         - port: 443
           protocol: TCP
@@ -249,6 +260,12 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
+        # Inside 0.0.0.0/0, and listed because a CNI that applies the 443
+        # rule's `except` to every port needs an entry at least as specific.
+        {{- range $exceptedRanges }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
       ports:
         - port: 5432
           protocol: TCP
@@ -258,10 +275,9 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 169.254.0.0/16
+              {{- range $exceptedRanges }}
+              - {{ . }}
+              {{- end }}
       ports:
         - port: 443
           protocol: TCP

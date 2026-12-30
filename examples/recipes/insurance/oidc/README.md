@@ -138,9 +138,14 @@ identity token, such as `gcloud auth print-identity-token` or `kubectl create to
   auditor verifies the files and needs no credential for that.
 - **Archive the cert public keys.** An export carries each agent signature and the cert
   thumbprint, not the key. The SDK credential exposes `publicKeyJwk`, which is what
-  `exports/agent-keys.json` holds. The CLI and the MCP server keep theirs in memory and
-  discard them, so signatures they sealed can be re-checked only from the cert's issuance
-  entry in a full vault dump, not from a per-record export.
+  `exports/agent-keys.json` holds. The CLI and the MCP server each add theirs to the JWK
+  Set file `AGLEDGER_AGENT_KEYS_FILE` names, and keep no record of it when that is unset:
+  signatures they sealed can then be re-checked only from the cert's issuance entry in a
+  full vault dump, not from a per-record export.
+- **The CLI leaves a cert and its private key on the host.** It keeps them in
+  `~/.agledger/oidc-certs/` (the directory 0700, each file 0600) and uses them again
+  until the cert is due for renewal. `AGLEDGER_OIDC_CERT_CACHE=off` keeps them in memory
+  for the one command instead. The MCP server holds its key in memory only.
 - **Every write under a cert is signed, the principal's verdict included.** The run seals
   signatures across 13 chains, at least one per create, register, activate, propose, accept,
   completion and verdict; step 5 prints how many it found and re-verified.

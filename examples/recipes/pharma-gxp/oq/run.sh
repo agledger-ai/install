@@ -11,7 +11,7 @@
 # verification-keys.json, oq.log and TRACEABILITY.md. Exit 0 iff every step passed and no
 # requirement is uncovered.
 set -uo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 OUT="${1:-oq-bundle}"
 rc=0
 step(){ printf '\n===== %s =====\n' "$1"; shift; "$@" || { rc=1; echo "STEP FAILED: $*"; }; }

@@ -1,0 +1,49 @@
+# NGINX in front of a sample API, asking an AGLedger Server for approvals.
+#
+#   GATE_KEY=<agent-checker key> docker compose up
+#
+# The Server is not part of this file: it is the one deploy/compose runs, reached
+# over that stack's own network, because it publishes its port on the host's
+# loopback only and a container cannot reach that. AGLEDGER_NETWORK names the
+# network when the stack runs under another project name. For a Server that runs
+# on the host itself, add docker-compose.host.yml.
+name: agledger-gate-nginx
+
+services:
+  nginx:
+    image: nginx:1.30-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        : "$${GATE_KEY:?set it to an agent key with scopeProfile agent-checker}" &&
+        umask 077 &&
+        exec /docker-entrypoint.sh nginx -g "daemon off;"
+    # The image writes these into nginx.conf.template as the container starts,
+    # and leaves NGINX's own variables alone.
+    environment:
+      GATE_KEY: ${GATE_KEY:-}
+      AGLEDGER_HOST: ${AGLEDGER_HOST:-agledger-api}
+      AGLEDGER_PORT: ${AGLEDGER_PORT:-3000}
+      NGINX_ENVSUBST_FILTER: "^(GATE_KEY|AGLEDGER_HOST|AGLEDGER_PORT)$$"
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "127.0.0.1:${GATE_PORT:-10000}:10000"
+    networks: [agledger, upstream]
+    depends_on: [api]
+
+  # The API being protected. It publishes no port and is only on the internal
+  # network, so NGINX is the one way to it.
+  api:
+    image: python:3-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
+    command: ["python", "-u", "/srv/upstream.py"]
+    volumes:
+      - ../gate-envoy/upstream.py:/srv/upstream.py:ro
+    networks: [upstream]
+
+networks:
+  agledger:
+    external: true
+    name: ${AGLEDGER_NETWORK:-compose_default}
+  upstream:
+    internal: true

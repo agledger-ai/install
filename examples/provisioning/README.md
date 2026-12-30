@@ -1,6 +1,6 @@
 # Provisioning Examples
 
-Example YAML configuration files for AGLedger's provisioning directory feature. These files demonstrate how to declare orgs, agents, webhooks, and custom contract schemas as code.
+Example YAML configuration files for AGLedger's provisioning directory feature. These files demonstrate how to declare orgs, agents, webhooks, custom contract schemas, and gate policies as code.
 
 ## Usage
 
@@ -161,7 +161,7 @@ cannot leave you holding an admin key nobody can read.
 
 ## Kubernetes ConfigMap
 
-Mount the provisioning directory as a ConfigMap. Only the four subdirectories
+Mount the provisioning directory as a ConfigMap. Only the subdirectories
 below are read, and a ConfigMap key cannot contain `/`. The key names the file;
 `items[].path` puts it in its subdirectory. A file mounted at the provisioning
 root instead is never opened, and the Server starts with nothing provisioned:
@@ -211,6 +211,7 @@ provisioning/
   agents/                # Standalone agent definitions (reference their org by name)
   webhooks/              # Webhook subscriptions (reference orgs/agents by name)
   schemas/               # Custom contract type schemas (inline or file references)
+  gate-policies/         # Which requests an API gateway holds for an approval, one entry per org
   trusted-issuers.yaml   # IdP trust anchors, at the provisioning root
 ```
 
@@ -308,7 +309,7 @@ entry instead to stop accepting new tokens while issued certs run to expiry.
 
 ## Schema entries
 
-Each entry under `schemas:` uses the same top-level placement as `POST /v1/schemas` for the keys it supports: `type` and `recordSchema`, and optionally `completionSchema`, `displayName`, `description`, `category`, `fieldMappings`, `defaultGateMode`, and `compatibilityMode`. Gate rules go in `fieldMappings` at the top level, exactly as in a register body (see `schemas/example.yaml`). Register fields outside that list (`defaultShare`, `coSignRequired`, and the other row-only federation toggles) are not provisioning-configurable; declaring them, or any other unknown key, fails the entry at load time rather than silently dropping it, so misplaced gate config can never provision a type that enforces nothing. The entry is what fails, not the file: the valid entries beside it still reconcile. What a failed entry does cost is pruning, which is suppressed for the whole run (see [Pruning](#pruning)). Every failed entry is reported under `loadErrors` on `GET /v1/admin/provisioning/status`, and a key or shape the entry validators reject is also logged as a WARN naming the file and the entry index. Rule wiring is validated at load with the same checks as the register API: malformed mapping elements, a negative `maxTolerance`, more `fieldMappings` than the register API accepts on any type, duplicate ruleIds, unknown verbs, and criteria/evidence paths that do not resolve against the schemas each fail the entry with a per-type error. An entry with more `fieldMappings` than `POST /v1/schemas` allows on a type with no org, but not more than it accepts on any type, still loads and applies; it is reported under `loadWarnings` on the reload response and on `GET /v1/admin/provisioning/status`, naming the entry and the cap the API would apply. A warning does not suppress prune.
+Each entry under `schemas:` uses the same top-level placement as `POST /v1/schemas` for the keys it supports: `type` and `recordSchema`, and optionally `completionSchema`, `displayName`, `description`, `category`, `fieldMappings`, `approval`, `defaultGateMode`, and `compatibilityMode`. An `approval` block (`pendingTtlSeconds`, `approvedTtlSeconds`, optional `maxRedemptions`) declares a permit Type: the entry fails if it also declares a structured `completionSchema`, `fieldMappings` or `defaultGateMode`, and an edit that adds or drops the block on a type already registered is reported in `errors[]`, whatever its `compatibilityMode`. Gate rules go in `fieldMappings` at the top level, exactly as in a register body (see `schemas/example.yaml`). Register fields outside that list (`defaultShare`, `coSignRequired`, and the other row-only federation toggles) are not provisioning-configurable; declaring them, or any other unknown key, fails the entry at load time rather than silently dropping it, so misplaced gate config can never provision a type that enforces nothing. The entry is what fails, not the file: the valid entries beside it still reconcile. What a failed entry does cost is pruning, which is suppressed for the whole run (see [Pruning](#pruning)). Every failed entry is reported under `loadErrors` on `GET /v1/admin/provisioning/status`, and a key or shape the entry validators reject is also logged as a WARN naming the file and the entry index. Rule wiring is validated at load with the same checks as the register API: malformed mapping elements, a negative `maxTolerance`, more `fieldMappings` than the register API accepts on any type, duplicate ruleIds, unknown verbs, and criteria/evidence paths that do not resolve against the schemas each fail the entry with a per-type error. An entry with more `fieldMappings` than `POST /v1/schemas` allows on a type with no org, but not more than it accepts on any type, still loads and applies; it is reported under `loadWarnings` on the reload response and on `GET /v1/admin/provisioning/status`, naming the entry and the cap the API would apply. A warning does not suppress prune.
 
 The schema bodies themselves are validated at load too, by the same meta-schema walk and Ajv trial compile `POST /v1/schemas` runs. A `recordSchema` or `completionSchema` must be a JSON object with `type: object` and a non-empty root `required` array; `$id`, `$data`, `$code`, `$async`, `prefixItems` and `contentSchema` are rejected; `format` must be one of the allowed values; regexes are checked for catastrophic backtracking; the body is bounded at depth 5, 200 nodes and 50 KB; and it must compile under Ajv, so a typo like `type: strng` fails here rather than on the first record. `GET /v1/schemas/meta-schema` serves the authoritative constraints, including the allowed formats and applicator keywords.
 
@@ -316,13 +317,45 @@ Omit `completionSchema`, or write `completionSchema: {}`, for a notarize-only ty
 
 Compatibility against existing versions needs a database round-trip, so it runs at reconcile rather than at load. Everything else the register API validates without touching the database runs at load, including the reserved-record-field guard.
 
-A change to anything the manifest digest covers (the schema bodies, `displayName`, `description`, `category`, `fieldMappings`, `compatibilityMode`) is registered as the next version, as `POST /v1/schemas` registers one, and is held to the same compatibility check under the current version's `compatibilityMode`; the version existing records and completions were validated against stays as it was, and the new version takes its status, so an edit does not re-enable a disabled type. An edit that mode refuses is reported in `errors[]` and nothing is written: reload once with the schemas unchanged and `compatibilityMode: none` (which registers the next version under that mode), then reload with the change, or use a new type name. Each version registered writes a signed `SCHEMA_REGISTERED` entry carrying the new digest to the platform schema chain, and a `schema.registered` row to `system_audit_log` that also names the digest it replaced, both marked `source: provisioning`. `defaultGateMode` is outside the digest, so a change to it writes no chain entry; it writes a `schema.default_gate_mode_changed` row to `system_audit_log` instead, naming the previous and new values. Any change to the stored compatibility mode also writes a `schema.compatibility_changed` row with the previous and new values, including the file putting back its own mode over one set through `PATCH /v1/schemas/{type}/versions/{version}`. A reload that changes nothing writes nothing and reports the type as neither created nor updated.
+A change to anything the manifest digest covers (the schema bodies, `displayName`, `description`, `category`, `fieldMappings`, `approval`, `compatibilityMode`) is registered as the next version, as `POST /v1/schemas` registers one, and is held to the same compatibility check under the current version's `compatibilityMode`; the version existing records and completions were validated against stays as it was, and the new version takes its status, so an edit does not re-enable a disabled type. An edit that mode refuses is reported in `errors[]` and nothing is written: reload once with the schemas unchanged and `compatibilityMode: none` (which registers the next version under that mode), then reload with the change, or use a new type name. Each version registered writes a signed `SCHEMA_REGISTERED` entry carrying the new digest to the platform schema chain, and a `schema.registered` row to `system_audit_log` that also names the digest it replaced, both marked `source: provisioning`. `defaultGateMode` is outside the digest, so a change to it writes no chain entry; it writes a `schema.default_gate_mode_changed` row to `system_audit_log` instead, naming the previous and new values. Any change to the stored compatibility mode also writes a `schema.compatibility_changed` row with the previous and new values, including the file putting back its own mode over one set through `PATCH /v1/schemas/{type}/versions/{version}`. A reload that changes nothing writes nothing and reports the type as neither created nor updated.
 
 `compatibilityMode` takes the same four values as `POST /v1/schemas` and is part of the manifest digest. Declared, it behaves exactly as it does on the API, so one body registered through either door with the same value carries one digest. Omitted, it is `backward`, the API's default, so a body registered through either door with the key omitted also carries one digest.
 
 A schema entry that fails any of this is skipped with a per-type error, and the rest of the directory still applies. The previously provisioned version of that type stays live and stays managed.
 
-The same per-entry rule holds for `orgs/`, `agents/` and `webhooks/`: an entry that fails its own validation is skipped and its siblings load. A file is skipped whole only when the document itself is unreadable: a YAML parse error (including a bare `${VAR}` with no default, above), or a missing `orgs:` / `agents:` / `webhooks:` / `schemas:` array. In every partial case prune is suppressed, because an absence in a config that did not fully load cannot be read as a deliberate removal. The one check that spans entries rather than living inside one, two agents claiming the same `oidcIss` + `oidcSub`, is reported but does not skip either entry: it is refused at apply time by the unique index, per agent.
+The same per-entry rule holds for `orgs/`, `agents/`, `webhooks/` and `gate-policies/`: an entry that fails its own validation is skipped and its siblings load. A file is skipped whole only when the document itself is unreadable: a YAML parse error (including a bare `${VAR}` with no default, above), or a missing `orgs:` / `agents:` / `webhooks:` / `schemas:` / `gatePolicies:` array. A gate policy is one org's whole list, so when a file under `gate-policies/`, or an entry there that names no org, does not load, no gate policy of that run is applied (see [Gate policies](#gate-policies)). In every partial case prune is suppressed, because an absence in a config that did not fully load cannot be read as a deliberate removal. The one check that spans entries rather than living inside one, two agents claiming the same `oidcIss` + `oidcSub`, is reported but does not skip either entry: it is refused at apply time by the unique index, per agent.
+
+## Gate policies
+
+An entry under `gatePolicies:` is one org's whole list of requests that need an approval before its API gateway forwards them: `orgName`, and `routes` exactly as `PUT /v1/admin/gate/policy` takes them. The first route that matches decides, and a request none matches is allowed.
+
+```yaml
+gatePolicies:
+  - orgName: Default
+    routes:
+      - methods: [POST, DELETE]
+        path: { prefix: /v1/refunds }
+        type: permit-http-request-v1
+        boundHeaders: [content-type]
+        body: full
+        caller:
+          subjectHeader: x-authenticated-subject
+          issuerHeader: x-authenticated-issuer
+```
+
+An entry is held to the validation that route runs. The shape is checked at load, and an error names the route and field (`gatePolicies[0].routes[2].path.prefix`). Whether each `type` is an active permit Type is checked at reconcile, after `schemas/` and the example Types of a new org, so an entry can name a Type the same directory declares. An entry that is refused changes no list: the one in force stays. An org that has no list yet has every gate check refused (503) until one applies, and `declaredUnapplied` on `GET /v1/admin/gate/policy` says why; system health and `GET /v1/admin/provisioning/status` name the org. When another file under `gate-policies/` is the one that did not load, the same holds for each org with no list whose own entry loaded with any route. **The exception is an org named only in a file or entry that did not load:** the Server cannot know which org that is, so its gate stays as it was, and with no list it allows every request. The load error is the only sign of it. `permit-http-request-v1` is seeded into an org when the org is created, so an org older than the release that ships it needs that Type registered before an entry can name it. An org has one list, so two entries for one org are both refused; put every route in one entry.
+
+While an entry declares the list, `PUT /v1/admin/gate/policy` answers 409 `PROVISIONING_MANAGED`, and `GET` reports `managedBy: "provisioning"`. Declaring a list for an org that wrote one through the API takes it over; the `admin.gate_policy_replaced` row in `system_audit_log` keeps the routes it replaced. A reload that changes nothing writes nothing.
+
+**Removing an entry does not lift the gate.** The last list declared stays in force. Without `PROVISIONING_PRUNE` it also stays managed, and each reload logs a WARN naming the org. With it, and at least one YAML file left in the directory, the list is handed back to the PUT with its routes unchanged, and an `admin.gate_policy_released` row is written. An org whose entry never applied has no last list: once every file under `gate-policies/` loads and none names it, its refused checks are allowed again, as before the entry was written, and an `admin.gate_policy_checks_restored` row is written (`admin.gate_policy_checks_refused` is the one from when they began to be refused). As with a prune, at least one YAML file has to be left in the directory. To hold no request, say so:
+
+```yaml
+gatePolicies:
+  - orgName: Default
+    routes: []
+```
+
+A change to the list never touches a permit. One that is waiting stays waiting, and an approval already given can still be used.
 
 ## Pruning
 
@@ -334,9 +367,9 @@ export PROVISIONING_PRUNE=true
 
 For an org or agent, a prune is a full offboarding in one transaction: its API keys are revoked, management is released (`managed_by` becomes NULL) and the account is deactivated. A deactivated account refuses every credential bound to it, including an SSO bearer and a live ephemeral cert, and `POST /v1/admin/api-keys` refuses to mint it a new one. Confirm it on `GET /v1/admin/orgs` or `GET /v1/admin/agents`, which report `deactivatedAt` and `managedBy` per row. To undo it, `POST /v1/admin/{orgs|agents}/{id}/reactivate` with a platform credential; a platform key is bound to neither an org nor an agent, so it still authenticates after a prune that took every org offline.
 
-Webhook subscriptions are deactivated the same way. A pruned schema type is only un-managed, not withdrawn: it stays registered and servable, so records already written against it keep validating.
+Webhook subscriptions are deactivated the same way. A pruned schema type is only un-managed, not withdrawn: it stays registered and servable, so records already written against it keep validating. A gate policy is released the same way, with its routes in force (see [Gate policies](#gate-policies)), and an entry that declares it again takes it back.
 
-A pruned name is not re-adoptable. Putting it back in the YAML does not pick the row up again, because the row is no longer managed and the reconciler will not adopt a resource it did not create; it reports the name as in use instead. Reactivate the existing row rather than re-declaring it. The Server's org is the one exception: once reactivated, it is taken over again by the org entry that names it (see [The org](#the-org)), while it is still deactivated that entry is refused with the reactivate call to make.
+A pruned org, agent, webhook or type name is not re-adoptable. Putting it back in the YAML does not pick the row up again, because the row is no longer managed and the reconciler will not adopt a resource it did not create; it reports the name as in use instead. Reactivate the existing row rather than re-declaring it. The Server's org is the one exception: once reactivated, it is taken over again by the org entry that names it (see [The org](#the-org)), while it is still deactivated that entry is refused with the reactivate call to make.
 
 On a single-org Server, a run in which an org entry is refused skips the prune, so renaming the org in YAML cannot deactivate the Server's only org.
 

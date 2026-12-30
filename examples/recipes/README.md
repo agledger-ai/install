@@ -11,12 +11,24 @@ recipe expects a notice channel) a `notify.yaml` describing the webhook
 subscriptions. You administer your own Server, so running `register.sh` against
 it *is* the install.
 
+Every `register.sh` runs [`register-types.sh`](register-types.sh) from this directory,
+so a recipe copied to another host needs that file in the directory above it. The
+scripts need `bash`, `curl` and `jq`, and say which is missing.
+
 `register.sh` registers each type under the publisher label `local`, the label
 every registration without one takes. Set `RECIPE_PUBLISHER=<label>` to register
 under a named publisher instead. Do that when the same types also reach the Org
 by manifest import (`POST /v1/schemas/import`) under that label: a type held
 under two publishers in one Org has to be named with its `publisher` on every
 create, and a bare type name is refused with a 422 that names both.
+
+`RECIPE_FORCE=1 ./register.sh` disables and deletes each type before it registers
+it, which resets a scratch Org to the recipe's exact schemas. It is destructive: do
+not run it against an Org with real data. The Server refuses to delete a type that
+has records; the script then enables the type again if it was `ACTIVE` and prints the
+refusal and the status it reads back. The same happens on Ctrl-C. When a type is left
+`DISABLED` or unregistered, or its status cannot be read, the script says so and what
+to run. `register-types.sh` documents the rest.
 
 An Org holds a capped number of Types, set by `enforcement.maxContractTypes` in the
 org config. Every Type the Org holds counts toward it: the example Types seeded at

@@ -11,7 +11,7 @@ set -euo pipefail
 
 # --- Shared Helpers ---
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"
 
@@ -89,34 +89,50 @@ worker_state_probe() {
   fi
 }
 
-# The probe runs on a leash. It is called from the EXIT trap, and bash will not
-# run the INT trap while the EXIT trap is running, so a `docker ps` against a
+# The probe is bounded, and out of reach of the terminal (run_bounded). It is
+# called from the EXIT trap, which ignores INT, so a `docker ps` against a
 # wedged daemon would hang the trap with no recovery text on screen and no way
-# to Ctrl-C out of it: the one outcome worse than the false alarm this whole
-# change exists to remove. A probe that overruns is killed and answers
-# `unknown`, which prints the same down-until-proven-otherwise text.
-WORKER_PROBE_TIMEOUT_DECISECONDS=50
+# to Ctrl-C out of it. A probe that overruns answers `unknown`, which prints the
+# down-until-proven-otherwise text.
+#
+# Asked twice, because a request an interrupted compose already sent is still
+# carried out by the daemon: an answer that moves between the two is `unknown`.
+WORKER_PROBE_TIMEOUT_SECONDS=5
+worker_state_twice() {
+  local first second
+  first="$(worker_state_probe)"
+  [[ "$first" == unknown ]] && { printf 'unknown\n'; return 0; }
+  sleep 1
+  second="$(worker_state_probe)"
+  [[ "$first" == "$second" ]] || second=unknown
+  printf '%s\n' "$second"
+}
 worker_state_now() {
-  local out_file pid waited=0
+  local out_file answer=""
   out_file="$(mktemp 2>/dev/null)" || { printf 'unknown\n'; return 0; }
-  worker_state_probe >"$out_file" 2>/dev/null &
-  pid=$!
-  while kill -0 "$pid" 2>/dev/null && (( waited < WORKER_PROBE_TIMEOUT_DECISECONDS )); do
-    sleep 0.1
-    waited=$(( waited + 1 ))
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
-    rm -f "$out_file"
-    printf 'unknown\n'
-    return 0
+  if run_bounded "$WORKER_PROBE_TIMEOUT_SECONDS" worker_state_twice >"$out_file" 2>/dev/null; then
+    answer="$(cat "$out_file" 2>/dev/null || true)"
   fi
-  wait "$pid" 2>/dev/null || true
-  local answer
-  answer="$(cat "$out_file" 2>/dev/null || true)"
   rm -f "$out_file"
   printf '%s\n' "${answer:-unknown}"
 }
+
+# Until the migration starts, the worker can go back to what it was doing: the
+# schema and .env's version are the ones it was running on. So a run that ends
+# between the worker stop and the migration starts it again rather than
+# reporting it down. These say whether that is possible: the ids of the worker
+# containers that were running when this run told them to stop, whether Docker
+# answered that none was, and whether the stop has answered.
+MIGRATION_STARTED=false
+WORKER_RUNNING_IDS=()
+WORKER_WAS_DOWN=false
+WORKER_STOP_IN_FLIGHT=false
+
+# Every step is done, and only the closing summary is left.
+UPGRADE_FINISHED=false
+
+# The temporary file backup.sh writes its archive's name into.
+BACKUP_NAME_FILE=""
 
 # Set when the migration refused the database as another release line's (a 1.x
 # install whose version this run could not read). No re-run of this tree can
@@ -154,7 +170,8 @@ ENV_REWRITTEN=false
 # backup it took is of the migrated schema, so the version to go back to is the
 # rollback marker's and the backup is the one the first attempt took.
 env_rewritten_hint() {
-  local previous backup_hint
+  local previous backup_hint archive
+  archive="$(unfinished_upgrade_backup "$(read_pre_upgrade_marker 2>/dev/null || true)" "$TARGET_VERSION")"
   if [[ "${RESUMING_FAILED_UPGRADE:-false}" == true ]]; then
     previous="$(read_pre_upgrade_marker 2>/dev/null || true)"
     backup_hint="the backup taken before the first attempt at this upgrade (a backup this run took is of the migrated schema)"
@@ -168,6 +185,11 @@ env_rewritten_hint() {
   error "The migrations for ${TARGET_VERSION} are applied and .env names ${TARGET_VERSION}, so the"
   error "previous version is no longer installed. Either fix what is reported above and finish:"
   error "  ./scripts/upgrade.sh ${TARGET_VERSION}          # re-run; applied migrations are skipped"
+  if [[ -n "$archive" ]]; then
+    error "or go back to ${previous:-the previous version} by restoring the backup taken before this upgrade changed anything:"
+    error "  ./scripts/restore.sh ${archive}"
+    return 0
+  fi
   error "or go back to ${previous:-the previous version} by restoring ${backup_hint}, from $(backup_root):"
   error "  ./scripts/restore.sh $(backup_root)/<backup>.tar.gz"
 }
@@ -184,8 +206,17 @@ worker_restart_hint() {
 
 cleanup() {
   local exit_code=$?
+  # A signal in here would restart the handler, or end it before it has said
+  # where things stand.
+  trap '' INT TERM HUP PIPE
+  set +e
+  discard_env_release_tmp
+  [[ -z "$BACKUP_NAME_FILE" ]] || rm -f "$BACKUP_NAME_FILE"
   local worker_now=untouched
-  if [[ $exit_code -ne 0 ]]; then
+  if [[ $exit_code -ne 0 && "$UPGRADE_FINISHED" == true ]]; then
+    error "The upgrade to ${TARGET_VERSION} had finished; only its closing summary was cut short."
+    error "Check: docker compose -f ${COMPOSE_DIR}/docker-compose.yml ps"
+  elif [[ $exit_code -ne 0 ]]; then
     echo ""
     if [[ "$FOREIGN_DATABASE" == true ]]; then
       foreign_database_hint
@@ -197,7 +228,19 @@ cleanup() {
       return 0
     fi
     if [[ "$WORKER_STOPPED" == true ]]; then
-      worker_now="$(worker_state_now)"
+      if [[ "$MIGRATION_STARTED" != true && ${#WORKER_RUNNING_IDS[@]} -gt 0 ]]; then
+        warn "The worker was told to stop and this run started no migration, so it is starting the worker"
+        warn "again. That first waits for the stop to finish: up to ${RESTART_AFTER_STOP_SECONDS} seconds in all."
+        worker_now=unconfirmed
+        if restart_after_stop "${WORKER_RUNNING_IDS[@]}"; then worker_now=restarted; fi
+      elif [[ "$MIGRATION_STARTED" != true && "$WORKER_WAS_DOWN" == true ]]; then
+        worker_now=was_down
+      elif [[ "$WORKER_STOP_IN_FLIGHT" == true ]]; then
+        # A worker that is still stopping reads as running.
+        worker_now=unknown
+      else
+        worker_now="$(worker_state_now)"
+      fi
     fi
     case "$worker_now" in
       untouched)
@@ -207,6 +250,29 @@ cleanup() {
         else
           error "Upgrade failed. Nothing was stopped, so your previous version is still running."
         fi
+        ;;
+      restarted)
+        error "Upgrade stopped before the migration. The worker had been told to stop, and this run has"
+        error "started it again: the same container, on the version it was running, and Docker reports it"
+        error "running. The ps command below shows it (healthy) once its healthcheck passes. This run"
+        error "started no migration and did not touch the API. To upgrade, run it again:"
+        error "  ./scripts/upgrade.sh ${TARGET_VERSION}"
+        ;;
+      unconfirmed)
+        error "Upgrade stopped before the migration. The worker had been told to stop, and this run asked"
+        error "Docker to start it again and could not confirm that it is running. Treat it as DOWN (no"
+        error "jobs, no webhook deliveries, no deadline sweeps) until the ps command below shows it up."
+        error "This run started no migration and did not touch the API. Start the worker with:"
+        error "  docker restart ${WORKER_RUNNING_IDS[*]}"
+        error "or run the upgrade again, which starts it at the end:"
+        error "  ./scripts/upgrade.sh ${TARGET_VERSION}"
+        ;;
+      was_down)
+        error "Upgrade stopped before the migration. The worker container was not running when this run"
+        error "reached it, and this run has not started it: no jobs, no webhook deliveries and no deadline"
+        error "sweeps until it is up. This run started no migration and did not touch the API. A completed"
+        error "upgrade starts it:"
+        error "  ./scripts/upgrade.sh ${TARGET_VERSION}"
         ;;
       up)
         error "Upgrade failed after the worker was stopped for the migration, and the worker is"
@@ -218,10 +284,10 @@ cleanup() {
         error "  ./scripts/upgrade.sh ${TARGET_VERSION}          # re-run; applied migrations are skipped"
         ;;
       unknown)
-        error "Upgrade failed AFTER the worker was stopped for the migration, and Docker could"
-        error "not be asked whether it came back. Treat the worker as DOWN until the ps command"
-        error "below says otherwise: while it is down there are no jobs, no webhook deliveries"
-        error "and no deadline sweeps."
+        error "Upgrade failed AFTER the worker was told to stop for the migration, and this run could"
+        error "not establish whether it is up: Docker did not answer, or the worker is still starting"
+        error "or stopping. Treat it as DOWN until the ps command below shows it (healthy): while it is"
+        error "down there are no jobs, no webhook deliveries and no deadline sweeps."
         worker_restart_hint
         ;;
       *)
@@ -238,13 +304,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-handle_sigint() {
+# INT, TERM and HUP all end the run through `exit`, so the EXIT trap sees a
+# non-zero status and prints where the install stands. A dropped SSH session
+# is a HUP. PIPE is ignored from here on: the terminal, or the `tee` the run
+# was piped into, may be gone, and a failed write must not end the script
+# before the EXIT trap has run.
+handle_signal() {
+  trap '' INT TERM HUP PIPE
+  # A write to a terminal or pipe that is gone fails; the EXIT trap still has to run to its end.
+  set +e
   echo ""
-  warn "Upgrade interrupted by user."
-  warn "Your services may be in a mixed state. Check: cd ${COMPOSE_DIR} && docker compose ps"
-  exit 130
+  warn "Upgrade interrupted ($1)."
+  [[ "$UPGRADE_FINISHED" == true ]] \
+    || warn "Your services may be in a mixed state. Check: cd ${COMPOSE_DIR} && docker compose ps"
+  exit "$2"
 }
-trap handle_sigint INT
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal HUP 129' HUP
 
 # --- Argument Parsing ---
 
@@ -417,17 +494,27 @@ fi
 
 # --- Already on the target version? ---
 #
-# Only if the stack is actually serving it. This script writes AGLEDGER_VERSION
-# before the restart, so a run whose `up -d --wait` failed left .env naming the
-# target with nothing up: on re-run the equality below held, "Nothing to do"
-# printed, and the recovery text the failed run gave ("set them in .env and
-# re-run this script") was a no-op against a stack that was down. Ask the API,
-# not `compose ps`: an unhealthy container is still `running`.
+# Only if the stack is actually running it. This script writes AGLEDGER_VERSION
+# before the restart, so .env naming the target does not say the restart
+# happened. Ask the API, not `compose ps`: an unhealthy container is still
+# `running`. An API that answers can still be the previous release's container,
+# or be up beside a worker that was stopped for the migration, which
+# stack_shortfall reads. RESUME_REASON is what was found, as one clause.
 RESUMING_FAILED_UPGRADE=false
+RESUME_REASON=""
 if [[ "$CURRENT_VERSION" == "$TARGET_VERSION" ]]; then
   detect_db_mode
   build_compose_cmd
-  if api_service_serving; then
+  if ! api_service_serving; then
+    RESUME_REASON="the API is not serving"
+  else
+    RESUME_REASON="$(stack_shortfall "$ENV_FILE")"
+  fi
+  if [[ -z "$RESUME_REASON" ]]; then
+    # A run that ended after the restart leaves the record open.
+    if [[ "$(pre_upgrade_backup_field target)" == "$TARGET_VERSION" ]]; then
+      finish_pre_upgrade_backup || warn "Could not mark $(pre_upgrade_backup_record) finished."
+    fi
     if [[ "$ENV_RECONCILED" == true ]]; then
       warn "Already running version ${TARGET_VERSION}, so nothing is pulled, backed up or restarted."
       warn "The .env repairs above are on disk, but the containers still hold the environment they"
@@ -449,12 +536,12 @@ if [[ "$CURRENT_VERSION" == "$TARGET_VERSION" ]]; then
     exit 0
   fi
   RESUMING_FAILED_UPGRADE=true
-  warn ".env names ${TARGET_VERSION} but the API is not serving, so this is a resumed upgrade,"
-  warn "not a no-op. Continuing: applied migrations are skipped and the restart is re-attempted."
+  warn ".env names ${TARGET_VERSION}, but ${RESUME_REASON}."
+  warn "So this is a resumed upgrade, not a no-op. Continuing: applied migrations are skipped and the restart is re-attempted."
   warn "The rollback marker is left holding the version the first attempt recorded."
   warn "If the database container is down as well, and the first attempt did not itself skip the"
-  warn "backup, that backup is already on disk: re-run with --skip-backup rather than fighting a"
-  warn "pg_dump against a stopped Postgres."
+  warn "backup, that backup is already on disk. This run reuses it when $(backup_root) records it;"
+  warn "otherwise re-run with --skip-backup rather than fighting a pg_dump against a stopped Postgres."
 fi
 
 # --- Detect Database Mode ---
@@ -559,7 +646,7 @@ fi
 
 echo ""
 if [[ "$RESUMING_FAILED_UPGRADE" == true ]]; then
-  echo -e "${YELLOW}Finish the interrupted upgrade to ${BOLD}${TARGET_VERSION}${NC}${YELLOW}? (.env already names it; the stack is not serving)${NC}"
+  echo -e "${YELLOW}Finish the interrupted upgrade to ${BOLD}${TARGET_VERSION}${NC}${YELLOW}? (.env already names it; ${RESUME_REASON})${NC}"
 else
   echo -e "${YELLOW}Upgrade AGLedger from ${BOLD}${CURRENT_VERSION}${NC}${YELLOW} to ${BOLD}${TARGET_VERSION}${NC}${YELLOW}?${NC}"
 fi
@@ -739,16 +826,17 @@ upgrade_image_preflight() {
 
 build_compose_cmd
 # The recovery text has to describe the state this run is actually in. On a
-# resumed run every clause of the fresh-run version is false: the first
-# attempt's backup exists, its migrations are applied, .env names the target
-# (that is how the resume was detected) and the stack is not serving. Telling
+# resumed run every clause of the fresh-run version is false: the migrations
+# are applied, and .env names the target (that is how the resume was detected)
+# over a stack that is not running it whole. Telling
 # an external-DB operator their database is untouched when it has already been
 # migrated is how a rollback gets reached for that nothing needs.
 if [[ "$RESUMING_FAILED_UPGRADE" == true ]]; then
   runtime_role_gate "before the backup" \
 "This is a resumed upgrade, so read the state before acting: the first attempt's migrations for
-${TARGET_VERSION} are applied and .env already names it. Nothing further has changed on THIS run.
-The original restart may have failed for the same reason this check just did."
+${TARGET_VERSION} are applied and .env already names it, but ${RESUME_REASON}.
+Nothing further has changed on THIS run. The original restart may have failed for the same reason
+this check just did."
 else
   runtime_role_gate "before the backup" \
 "Nothing has changed yet: no backup has been taken, no migration has run, and .env still
@@ -852,12 +940,28 @@ vault_key_gate
 
 step "Pre-upgrade backup"
 
+# The version this upgrade started from. A resumed run's CURRENT_VERSION is the
+# target, and the first attempt left the real one in the rollback marker.
+UPGRADE_FROM="$CURRENT_VERSION"
+[[ "$RESUMING_FAILED_UPGRADE" != true ]] || UPGRADE_FROM="$(read_pre_upgrade_marker)"
+# An attempt at this same upgrade that ran its migration and did not finish may
+# have migrated the database, and a dump taken now would then be of the schema
+# the previous release does not run on. The archive that attempt took first is
+# the one to go back to, so it is kept as this upgrade's backup. An attempt that
+# stopped before its migration changed nothing, so this run takes its own.
+REUSED_BACKUP="$(unfinished_upgrade_backup "$UPGRADE_FROM" "$TARGET_VERSION")"
+
 if [[ "$SKIP_BACKUP" == true ]]; then
   warn "Backup skipped (--skip-backup). This is NOT recommended for production."
+elif [[ -n "$REUSED_BACKUP" ]]; then
+  info "Reusing the backup an unfinished attempt at this upgrade took: ${REUSED_BACKUP}"
+  info "No new one is taken, because that attempt started the migration. Anything written"
+  info "since that archive is not in it; ./scripts/backup.sh takes a separate backup of the database as it is."
 else
   if [[ -x "$BACKUP_SCRIPT" ]]; then
     info "Running backup..."
-    if ! "$BACKUP_SCRIPT"; then
+    BACKUP_NAME_FILE="$(mktemp)"
+    if ! BACKUP_ARCHIVE_NAME_FILE="$BACKUP_NAME_FILE" "$BACKUP_SCRIPT"; then
       # The pgboss check waits until after the migration, which repairs the
       # schema; pg_dump reads it first, as DATABASE_URL_DIRECT or DATABASE_URL
       # when DATABASE_URL_MIGRATE is unset, so a role that cannot use it stops
@@ -871,6 +975,16 @@ else
       fatal "Backup failed. Fix the issue or use --skip-backup to proceed without a backup (not recommended)."
     fi
     info "Backup complete"
+    # Not recorded on a resumed run: this archive holds the migrated schema.
+    if [[ "$RESUMING_FAILED_UPGRADE" != true ]]; then
+      BACKUP_NAME="$(cat "$BACKUP_NAME_FILE" 2>/dev/null || true)"
+      if [[ -z "$BACKUP_NAME" ]] || ! write_pre_upgrade_backup_record "$BACKUP_NAME" "$UPGRADE_FROM" "$TARGET_VERSION" in-progress; then
+        warn "Could not record which archive this upgrade took in $(pre_upgrade_backup_record). A re-run"
+        warn "takes another backup, and backup.sh does not exempt this one from --keep."
+      fi
+    fi
+    rm -f "$BACKUP_NAME_FILE"
+    BACKUP_NAME_FILE=""
   else
     warn "Backup script not found at ${BACKUP_SCRIPT}."
     warn "Proceeding without backup."
@@ -922,9 +1036,21 @@ fi
 if [[ -z "$WORKER_CONTAINER" ]]; then
   info "No worker container on this host; nothing to stop."
 else
+  # Which of them are running, read before the stop: the EXIT trap starts those
+  # again when the run ends before the migration, and no other.
+  if WORKER_RUNNING_OUT="$(running_service_containers agledger-worker)"; then
+    while IFS= read -r cid; do
+      [[ -z "$cid" ]] || WORKER_RUNNING_IDS+=("$cid")
+    done <<< "$WORKER_RUNNING_OUT"
+    [[ ${#WORKER_RUNNING_IDS[@]} -gt 0 ]] || WORKER_WAS_DOWN=true
+  fi
+  # Set before the stop: a stop that is interrupted or fails part-way may have
+  # taken the worker down, or may still be about to.
+  WORKER_STOP_IN_FLIGHT=true
+  WORKER_STOPPED=true
   "${COMPOSE[@]}" stop agledger-worker \
     || fatal "Could not stop agledger-worker. Refusing to migrate while it may still be processing jobs. Stop it by hand and re-run: (cd ${COMPOSE_DIR} && docker compose stop agledger-worker)"
-  WORKER_STOPPED=true
+  WORKER_STOP_IN_FLIGHT=false
   info "Worker stopped"
 fi
 
@@ -962,6 +1088,12 @@ if [[ "$USES_BUNDLED_PG" == true ]]; then
     MIGRATE_RUN_ARGS=(--no-deps)
   fi
 fi
+# Written before the migration runs: from here a re-run reuses the recorded
+# archive, so the record has to say so before the schema can change.
+if ! mark_pre_upgrade_migration_started "$UPGRADE_FROM" "$TARGET_VERSION"; then
+  fatal "Could not update $(pre_upgrade_backup_record), which a re-run reads to find this upgrade's backup. Nothing was migrated. Make the file writable and re-run."
+fi
+MIGRATION_STARTED=true
 while :; do
   MIGRATE_STATUS=0
   AGLEDGER_VERSION="${TARGET_VERSION}" AGLEDGER_IMAGE_PIN="${TARGET_IMAGE_PIN}" \
@@ -1006,14 +1138,19 @@ already applied will be skipped." \
 
 step "Updating configuration"
 
-upsert_env_var AGLEDGER_VERSION "${TARGET_VERSION}" "$ENV_FILE"
+# The version and the digest it belongs to, in one rename. With no digest a pin
+# from the previous version is dropped, or the restart would run its bytes.
+# Everything that had to run the target image before this point was handed it
+# directly.
+write_env_release "$TARGET_VERSION" "$TARGET_IMAGE_PIN" "$ENV_FILE" \
+  || fatal "Could not rewrite ${ENV_FILE}, which is unchanged. The migrations are applied: free the disk or fix the permissions on ${COMPOSE_DIR} and re-run."
 ENV_REWRITTEN=true
+# Compose reads the environment ahead of the file, so a value the caller
+# exported would decide what the restart runs.
+export AGLEDGER_VERSION="$TARGET_VERSION" AGLEDGER_IMAGE_PIN="$TARGET_IMAGE_PIN"
 info "Updated AGLEDGER_VERSION=${TARGET_VERSION} in .env"
 
-# The digest, in the same breath as the version it belongs to. Everything that
-# had to run the target image before this point was handed it directly.
 if [[ -n "$TARGET_IMAGE_PIN" ]]; then
-  upsert_env_var AGLEDGER_IMAGE_PIN "$TARGET_IMAGE_PIN" "${COMPOSE_DIR}/.env"
   # Verified or not, the digest is what the upgrade runs. Only the run that
   # verified it may say so: on a host without cosign this upgrade already
   # printed "Proceeding UNVERIFIED", and the two lines have to agree.
@@ -1022,10 +1159,6 @@ if [[ -n "$TARGET_IMAGE_PIN" ]]; then
   else
     warn "Pinned upgrade to UNVERIFIED digest (${UNVERIFIED_REASON:-not verified}): ${RESOLVED_DIGEST}"
   fi
-else
-  # Drop any stale pin from a prior version so the restart runs the NEW target,
-  # not the old digest.
-  delete_env_var AGLEDGER_IMAGE_PIN "${COMPOSE_DIR}/.env"
 fi
 
 # --- Restart All Services ---
@@ -1157,6 +1290,10 @@ fi
 
 # --- Summary ---
 
+if [[ "$(pre_upgrade_backup_field target)" == "$TARGET_VERSION" ]]; then
+  finish_pre_upgrade_backup || warn "Could not mark $(pre_upgrade_backup_record) finished. Delete it before upgrading to ${TARGET_VERSION} again."
+fi
+UPGRADE_FINISHED=true
 echo ""
 echo -e "${GREEN}=============================================================================${NC}"
 echo -e "${GREEN}  AGLedger: Upgrade Complete${NC}"
@@ -1168,5 +1305,9 @@ echo ""
 echo -e "  ${BOLD}Verify:${NC}"
 echo -e "    curl -s http://localhost:$(resolve_host_port AGLEDGER_HOST_PORT 3001)/health/ready | jq ."
 echo -e "    docker compose -f ${COMPOSE_DIR}/docker-compose.yml ps"
+echo ""
+echo -e "  An upgrade adds no Type to an Org that exists. To use a Type this release"
+echo -e "  ships, such as a permit Type for a gate policy, register it first:"
+echo -e "  README.md, \"Two releases against one schema\"."
 echo ""
 echo -e "${GREEN}=============================================================================${NC}"

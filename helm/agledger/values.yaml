@@ -1411,9 +1411,7 @@ networkPolicy:
   # A NetworkPolicy does nothing unless the cluster's CNI enforces it. Calico,
   # Cilium and the like do; on EKS the VPC CNI enforces only with its network
   # policy support turned on (off by default), and until then every policy this
-  # chart renders is accepted and ignored. With it on, an external database on a
-  # private address also needs an extraEgress entry (below): that CNI applies
-  # the private ranges the 443 rule excepts to the database port as well.
+  # chart renders is accepted and ignored.
   enabled: true
   # Who may reach the API on port 3000. Each entry is a namespaceSelector AND a
   # podSelector, and the namespaceSelector is required: a pod label alone is not
@@ -1458,7 +1456,7 @@ networkPolicy:
   # so this is off by default; IRSA needs no entry, since it reaches STS on 443.
   allowEksPodIdentity: false
   # Egress rules appended to the api and worker policies, in NetworkPolicy
-  # `egress` shape. The shipped rules admit DNS, the database, the OTLP
+  # `egress` shape. The shipped rules admit DNS, the database on 5432, the OTLP
   # collector, and 443 to public addresses only, so anything else the Server
   # connects to needs an entry here. The common one is an anchor store that is
   # not public S3 on 443: an in-cluster object store (MinIO on 9000, for an
@@ -1480,16 +1478,6 @@ networkPolicy:
   #          cidr: 10.20.0.0/16
   #    ports:
   #      - port: 443
-  #        protocol: TCP
-  # An external database on a private address (RDS or Aurora in the VPC) under
-  # the EKS VPC CNI's network policy support: the database's subnet CIDRs, on
-  # its port. Without it the api and worker time out connecting to it, while
-  # the preflight and migration Jobs, which no policy selects, succeed:
-  #  - to:
-  #      - ipBlock:
-  #          cidr: 10.0.16.0/20
-  #    ports:
-  #      - port: 5432
   #        protocol: TCP
   extraEgress: []
 
@@ -1552,8 +1540,9 @@ provisioning:
     agents: ""       # ConfigMap name for agents/*.yaml
     webhooks: ""     # ConfigMap name for webhooks/*.yaml
     schemas: ""      # ConfigMap name for schemas/*.yaml
+    gatePolicies: "" # ConfigMap name for gate-policies/*.yaml
     # ConfigMap carrying trusted-issuers.yaml. Mounted as a directory at
-    # <configPath>/trusted-issuers/, like the four above, but projecting a
+    # <configPath>/trusted-issuers/, like the ones above, but projecting a
     # single key: the ConfigMap must have one named exactly
     # `trusted-issuers.yaml`, and any other key is not projected. The loader
     # takes the file at <configPath>/trusted-issuers/trusted-issuers.yaml or at
@@ -1595,6 +1584,21 @@ provisioning:
   #        eventTypes:
   #          - record.created
 
+  # Which requests an API gateway holds for an approval, one entry per org, in
+  # place of PUT /v1/admin/gate/policy, which is refused while an entry declares
+  # the list. Removing an entry leaves its routes in force; `routes: []` is what
+  # holds nothing.
+  gatePolicies: {}
+  #  my-api.yaml: |
+  #    gatePolicies:
+  #      - orgName: My Corp
+  #        routes:
+  #          - path: { prefix: /v1/refunds }
+  #            type: permit-http-request-v1
+  #            boundHeaders: [content-type]
+  #            body: full
+  #            caller: { subjectHeader: x-authenticated-subject }
+
   # Which external IdPs this Server accepts JWTs from. A list, not a map of
   # files: the loader reads one fixed file name, `trusted-issuers.yaml`, which
   # the chart projects at <configPath>/trusted-issuers/ and renders these
@@ -1627,7 +1631,8 @@ provisioning:
   #     cert this row mints: the IdP's mapped scopes claim can narrow it and can
   #     never widen it, and a claim sharing nothing with it is refused rather
   #     than minted scopeless. Agent-role profiles only (agent-full,
-  #     agent-readonly, agent-performer-only). The ceiling keys on this field
+  #     agent-readonly, agent-performer-only, agent-approver,
+  #     agent-checker). The ceiling keys on this field
   #     alone, so it holds whether or not the row also creates agents: set it
   #     with autoProvisionAgents left false to cap an IdP whose agents you bind
   #     by hand, and clearing the flag later does not lift it off the agents the

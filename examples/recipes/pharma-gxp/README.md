@@ -266,7 +266,11 @@ and whether anything else wrote to the system in the window is the system's own 
 `sor/setup.sh` stands up Odoo 18.0 Community with the OCA `manufacture` addons
 (`quality_control_oca`, `quality_control_stock_oca`, `quality_control_mrp_oca`) on
 `127.0.0.1:18069`, pinned to an OCA commit (`setup.sh` stops if it cannot check that commit
-out). `sor/seed-sor.py` creates the fixtures: a
+out). If it is interrupted, run it again: a `gxp` database the script was still creating is
+dropped and created again, because Odoo cannot resume a module load part-way, and so is one
+where Odoo never finished installing its `base` module. A database that already existed and
+only lacks modules gets them and is never dropped. An admin
+password you have changed is kept. `sor/seed-sor.py` creates the fixtures: a
 lot-tracked intermediate and solvent, a BOM, two solvent lots with incoming inspections (one
 passed, one failed), the control plan as a `qc.test` whose questions are the check names, a
 release assay test on the production-done trigger, and one finished historic batch
@@ -355,7 +359,7 @@ the **Webhooks** guide.
 
 ## Air-gapped
 
-This recipe is files. Once you have this directory on the target host, `register.sh` talks only to
+This recipe is files. Once you have this directory and `../register-types.sh` on the target host, `register.sh` talks only to
 the `AGLEDGER_API_URL` you give it (your own Server) and makes no outbound calls to any registry,
 our website, Docker Hub, or npm. The reference system of record under `sor/` is a separate system: `setup.sh` clones the OCA
 `manufacture` repository and `docker compose` pulls the `odoo:18.0` and `postgres:16` images, so

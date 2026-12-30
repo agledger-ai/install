@@ -26,7 +26,7 @@ set -euo pipefail
 #   2 = the image is neither on a reachable registry nor in the image store
 # =============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"
 

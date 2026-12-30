@@ -1,0 +1,28 @@
+# What Traefik listens on. The routes are in dynamic.yaml.
+entryPoints:
+  public:
+    address: ":10000"
+    http:
+      # Below the Server's own limit on a request head, so that a longer one is
+      # refused here, as the client's.
+      maxHeaderBytes: 32768
+      # `X_Authenticated_Subject` is another header to Traefik and the same one
+      # to an API that folds underscores, so a client's never gets through.
+      aliasHeadersStrategy: delete
+  # Traefik's own way to the Server, reachable from inside this container alone.
+  # forwardAuth cannot add a header to the check, so the check goes through
+  # here, where the gate key is put on it and not on the client's request.
+  gate:
+    address: "127.0.0.1:10001"
+    http:
+      aliasHeadersStrategy: delete
+    forwardedHeaders:
+      # Keep the X-Forwarded-* headers forwardAuth wrote.
+      trustedIPs: ["127.0.0.1/32"]
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yaml
+
+log:
+  level: INFO

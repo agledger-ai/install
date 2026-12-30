@@ -174,7 +174,7 @@ subscriptions in `notify.yaml`, see the **Webhooks** guide.
 
 ## Air-gapped
 
-This recipe is files. Once you have this directory on the target host, `register.sh`
+This recipe is files. Once you have this directory and `../register-types.sh` on the target host, `register.sh`
 talks only to the `AGLEDGER_API_URL` you give it (your own Server) and makes no
 outbound calls to any registry, our website, Docker Hub, or npm. The sanctions / PEP
 screening engine is a separate system you operate; an on-premises or air-gapped

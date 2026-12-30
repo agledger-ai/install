@@ -21,7 +21,7 @@
 # Writes oidc.env beside this script (mode 600): the agent ids, URLs and client secrets
 # walkthrough.mjs reads. Safe to re-run: an existing trust row and existing bound agents are reused.
 set -uo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 for v in ADJUSTER_SECRET SUPERVISOR_SECRET AUDITOR_SECRET UNBOUND_SECRET; do
   # A value already in the environment wins over the file.
   if [ -z "${!v:-}" ] && [ -f "$HERE/idp/secrets.env" ]; then

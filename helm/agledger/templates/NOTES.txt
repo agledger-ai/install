@@ -124,6 +124,16 @@ Provisioning:
   Or:          kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "agledger.fullname" . }}-api -- sh -c 'kill -HUP 1'
   Provisioning content set in values rolls the api pods on helm upgrade,
   and they reconcile it at boot.
+  {{- if or ((.Values.provisioning).gatePolicies) (((.Values.provisioning).existingConfigMaps).gatePolicies) }}
+  Gate policies: a declared policy the Server cannot apply leaves the release
+  healthy and every gate check of that Org refused. An Org created by an
+  earlier release lacks the permit Types (an upgrade adds none), which is one
+  cause. Check after each install or upgrade:
+    curl -H "Authorization: Bearer <admin-key>" {{ $apiBase }}/v1/admin/gate/policy
+  `checksRefused: true` says so, and `GET /v1/admin/provisioning/status`
+  names the cause. Registering the Type is in the README, under "Two
+  releases against one schema".
+  {{- end }}
   {{- $existing := list }}
   {{- range $k, $v := ((.Values.provisioning).existingConfigMaps | default dict) }}{{ if $v }}{{ $existing = append $existing $v }}{{ end }}{{ end }}
   {{- if $existing }}
@@ -279,16 +289,6 @@ target-type ip connects from VPC addresses, not from a pod; give it the load bal
 {{- range ((.Values.monitoring).serviceMonitor).scrapeFrom }}
   - pods {{ toJson ((.podSelector) | default dict) }} in namespaces {{ toJson ((.namespaceSelector) | default dict) }}
 {{- end }}
-{{- end }}
-{{- if and (not (include "agledger.bundledPostgres" .)) (not (regexMatch "\"port\":\"?5432\\b" (toJson .Values.networkPolicy.extraEgress))) }}
-
-  On EKS with the VPC CNI's network policy support on, a database on a private
-  address (RDS or Aurora in the VPC) also needs its subnet CIDRs, on its port,
-  under networkPolicy.extraEgress. That CNI applies the private ranges the
-  policy's 443 rule excepts to the database port too. Without the entry
-  the preflight and migration Jobs succeed, and then the api and worker
-  crash-loop on "Connection terminated due to connection timeout". values.yaml
-  has an example.
 {{- end }}
 {{- end }}
 

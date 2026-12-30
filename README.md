@@ -197,7 +197,7 @@ manage (its key has to be named `trusted-issuers.yaml`). Either way the chart pr
 
 **Provisioning on a `helm upgrade`.** The reconcile runs in the API process: at boot, on SIGHUP, and
 on `POST /v1/admin/provisioning/reload`. Content the chart renders from values (`provisioning.orgs`,
-`agents`, `webhooks`, `schemas`, `trustedIssuers`) is hashed into the API pods' `checksum/provisioning`
+`agents`, `webhooks`, `schemas`, `gatePolicies`, `trustedIssuers`) is hashed into the API pods' `checksum/provisioning`
 annotation, so an upgrade that changes it rolls them and the new pods reconcile it at boot. A
 ConfigMap named in `provisioning.existingConfigMaps` is yours, and the chart does not hash it: an
 edit rolls nothing. Its mounted files refresh on the kubelet's sync period (about a minute by
@@ -293,6 +293,15 @@ kubectl logs -n <namespace> --tail=-1 \
 ```
 
 `scripts/helm-install.sh` prints it for you. Apply what it asks for and run the installer again: a failed release keeps its name, and the re-run reconciles it in place rather than refusing the name, so nothing needs uninstalling first. It reads the version off the release's own revisions, including a first install that never reached `deployed`, so a plain re-run stays on the version that install named.
+
+A run of `helm-install.sh` that is interrupted says where the release stands and what to run next. If helm itself was killed, the release can be left `pending-install` or `pending-upgrade`, which helm refuses to upgrade: the next run stops before it changes anything and prints the command that clears it. The release's Secret outlives a `helm uninstall`, and an install under the same name and namespace reuses the vault signing key in it instead of generating one. To start with a new key, for a new, empty database only, delete that Secret first and keep a copy of it. If a release exists and its Secret does not, the script refuses to upgrade, because that would replace the vault signing key, `API_KEY_SECRET` or the bundled database's password, and prints the command that writes the Secret back from helm's own record. It also refuses when the Secret is there, holds no `VAULT_SIGNING_KEY`, and neither the release's stored values nor this run names a key or a KMS key: a key generated over an install that had one leaves the Server unable to sign, so the key goes back first, from helm's record or your backup. (Where the release's stored values hold the key, the upgrade writes it back into the Secret.)
+
+The chart applies that Secret as a pre-upgrade hook, so helm deletes it and creates it again on every upgrade, `helm upgrade` run by hand included. A helm process killed between the two leaves the release without its Secret. Do not upgrade again in that state: the chart would generate new values. Write the Secret back from the last revision helm recorded (`helm history <release> -n <namespace>` lists them), then upgrade:
+
+```bash
+helm get hooks <release> --namespace <namespace> --revision <revision> \
+  | kubectl apply --namespace <namespace> -f - -l 'app.kubernetes.io/instance=<release>,!app.kubernetes.io/component'
+```
 
 `restore.sh` asks it too, after the restore and before it starts anything. A restore rebuilds the database the runtime role's access rests on, so it is the same question at a different moment: your rows are back, and the check answers whether the role can read them. Stopping there leaves the data restored and the API and Worker still stopped, rather than a stack coming up unhealthy with nothing naming the reason. Stopping there still prints everything the run has to tell you about the database now on disk, including that `api_keys` came from the backup and which keys that invalidates, so the grant you run and the credential you use are both in front of you.
 
@@ -494,13 +503,15 @@ git fetch --tags && git checkout v<version>
 
 `upgrade.sh` never updates itself, only the image, and a release's `.env` reconcile steps ship in the new script: minting the `METRICS_AUTH_TOKEN` that the production default for `/metrics` requires, when `.env` has none, is one of them. Running an older copy skips them. If you already upgraded with one, check out the tag of the version you are on and re-run `upgrade.sh` against it: it reconciles `.env`, prints the `docker compose up -d` that makes the repairs live, and stops without pulling, backing up or restarting anything. `restore.sh` performs the same reconcile before it starts the stack, so a DR restore onto a host whose `compose/.env` lacks those repairs does not bring up a Server missing them.
 
-"Already on that version" means the stack is serving it. If `.env` names the target and the API is not answering `/health`, the run treats it as an interrupted upgrade rather than a no-op: it re-attempts the restart and leaves the rollback marker holding the version the first attempt recorded.
+A run that ends after it told the worker to stop and before it started a migration (Ctrl-C, a dropped session, a failed check) starts the worker again on the version it was running, and says whether Docker reports it running. That can take up to 150 seconds, because it waits for the stop to finish first.
+
+"Already on that version" means the stack is running it: the API answers, its container runs the image `.env` names, and every worker container on the host is running (a host with none is not held to that). When `.env` names the target and one of those does not hold, or Docker cannot say, the run names which and treats it as an interrupted upgrade rather than a no-op: it re-attempts the restart and leaves the rollback marker holding the version the first attempt recorded.
 
 "Serving" throughout means the API answers `/health/ready`, the endpoint that runs a query, not the static 200 at `/health`. A Server pointed at a database that is down, gone or refusing its credentials answers the second one.
 
-The upgrade script creates a backup before upgrading, and writes `backup/.pre-upgrade-version-<compose project>` naming what to roll back to. That marker is written even under `--skip-backup`, and even on a host with no `backup/` directory yet. Rollback is `./scripts/restore.sh <backup>`: each archive records the version it was taken from, and the restore returns the install to that version, because the dump and the schema have to agree. It fetches that image before it drops anything and refuses with the database untouched if it cannot, naming both ways forward. Where it does not move the version at all (an archive too old to carry the record, or `--keep-version`), the run says in one line which version is actually serving, and where it knows which version to return to, the command that gets there.
+The upgrade script creates a backup before upgrading, and writes `backup/.pre-upgrade-version-<compose project>` naming what to roll back to. That marker is written even under `--skip-backup`, and even on a host with no `backup/` directory yet. Beside it, `.pre-upgrade-backup-<compose project>` records which archive the upgrade took. Re-running an upgrade that started its migration and did not finish reuses that archive instead of taking a new one, because the database may already be migrated, so anything written after the archive was taken is not in it. An upgrade that stopped before its migration left the previous version serving, and the re-run takes a new backup. Rollback is `./scripts/restore.sh <backup>`: each archive records the version it was taken from, and the restore returns the install to that version, because the dump and the schema have to agree. It fetches that image before it drops anything and refuses with the database untouched if it cannot, naming both ways forward. Where it does not move the version at all (an archive too old to carry the record, or `--keep-version`), the run says in one line which version is actually serving, and where it knows which version to return to, the command that gets there.
 
-On an external database, `restore.sh` restores into the database `DATABASE_URL` names, and drops and recreates that one. `POSTGRES_DB` configures the bundled PostgreSQL container and has no bearing on an external install. Before dropping, it checks the database looks like an AGLedger one (a `public.records` table); on a shared managed instance, where a database of the same name may belong to something else, that check is what stands between a restore and an unrecoverable drop. Pass `--force` to restore into a database that does not have the table yet.
+On an external database, `restore.sh` restores into the database `DATABASE_URL` names, and drops and recreates that one. `POSTGRES_DB` configures the bundled PostgreSQL container and has no bearing on an external install. Before dropping, it checks the database looks like an AGLedger one (a `public.records` table); on a shared managed instance, where a database of the same name may belong to something else, that check is what stands between a restore and an unrecoverable drop. Pass `--force` to restore into a database that does not have the table yet. An external-database restore needs `psql` on the host that runs the script, which `backup.sh` does not: the bundled container's client is not there to borrow.
 
 The dump's privileges are restored with it: the DML grants, the `ALTER DEFAULT PRIVILEGES`, and the append-only `REVOKE`s on the audit chain, so a least-privilege role comes back able to serve. Restoring onto a server that does not carry the same roles (a cross-server DR) reports the grants it could not apply and continues; the runtime-role check that follows decides whether the Server starts.
 
@@ -510,7 +521,7 @@ Every upgrade path migrates the database before the new processes exist. On Kube
 
 The chart ships `strategy.type: Recreate` for both the API and the worker, which holds that window to the gap between the old pods stopping and the new ones passing their probes. Setting `api.strategy.type` or `worker.strategy.type` to `RollingUpdate`, which is what a multi-node install wants, stretches it across the whole rollout: pods of both releases answer the same Service, behind the same load balancer, at the same time. Two things follow from that, and only the second needs anything from you.
 
-**Within a major version, the schema is safe in both directions.** A release removes or tightens nothing the release before it in the same major reads or writes; a removal waits for the release after. Each release is checked by running the previous release's database tests against the new schema before it ships, so the mixed window needs no ordering and no maintenance mode. A new major does not keep this: its migrations remove what the previous major reads and writes, so no process of the previous major may serve once the migration has run, and going back means restoring the backup taken before the upgrade.
+**Within a major version, the schema is safe in both directions.** A release removes or tightens nothing the release before it in the same major reads or writes; a removal waits for the release after. Each release is checked by running the previous release's database tests against the new schema before it ships, so the mixed window needs no ordering and no maintenance mode. That covers the schema, not every row: a record of a kind a release introduces is one the release before it cannot read (see permits, below). A new major does not keep this: its migrations remove what the previous major reads and writes, so no process of the previous major may serve once the migration has run, and going back means restoring the backup taken before the upgrade.
 
 **A security control a release introduces is in force only once no process of the previous release remains.** Such a control is checked by the processes carrying that release and by no other, so applying a restriction mid-rollout applies it on some of the pods answering the load balancer and not the rest. `GET /v1/admin/system-health` answers the question: `connectedVersions` lists every AGLedger version holding a connection on the database, each with how many connections and when the oldest of them was opened, and the control binds every request once that list holds one entry. `connectedVersions: null` means the view could not be read, which is not the same as nothing being connected.
 
@@ -518,9 +529,41 @@ The chart ships `strategy.type: Recreate` for both the API and the worker, which
 
 **A migration can run out of lock budget under sustained writes.** A migration that cannot take a table's lock within `MIGRATION_LOCK_TIMEOUT` (default `30s`) rolls back whole with `lock_not_available`. On Compose the migrate CLI exits 75 for this failure alone and `upgrade.sh` retries it, three attempts in all, with the previous API serving throughout. On Kubernetes the migrate Job retries up to its `backoffLimit`; on an external database it is a pre-upgrade hook, so the previous release keeps serving, but on bundled PostgreSQL it is an ordinary resource and the new pods start without waiting for it, crashlooping until a migration lands. If it still fails, set `MIGRATION_LOCK_TIMEOUT=120s` (`compose/.env`, or `migrate.extraEnv` on the chart) and re-run, or upgrade in a low-traffic window. On the chart, size `helm upgrade --timeout` (default 5m) to cover every Job attempt: about four times the lock budget plus the migration's own run time, or Helm reports the hook failed while a later attempt is still running.
 
-**A migration holds the tables it changes until it commits.** Requests through the previous release's pods that touch those tables wait for it, and then complete. A migration therefore changes the schema and builds what it needs, and leaves a rewrite of existing rows to the worker of the new release, which does it afterwards in short batches that lock only the rows they write. The migration of this release holds `records` and `audit_vault` (ACCESS EXCLUSIVE) for its whole run, so record reads and writes and every chain append wait until it commits; the run is short except for one rewrite of `record_federation_state`, which takes a few seconds per million federation legs. The backfill on this release is `records.trace_id`: `?traceId=` on `/v1/records/search` finds a record created before the upgrade once the worker's `trace-id-backfill` task has reached it, `agledger_maintenance_sweep_rows_total{task="trace-id-backfill"}` counts the records it fills, and the worker logs `records.trace_id backfill finished` once it has walked them all.
+**A migration holds the tables it changes until it commits.** Requests through the previous release's pods that touch those tables wait for it, and then complete. A migration therefore changes the schema and builds what it needs, and leaves a rewrite of existing rows to the worker of the new release, which does it afterwards in short batches that lock only the rows they write. The migration of this release holds `records` and `audit_vault` (ACCESS EXCLUSIVE) for its whole run, so record reads and writes and every chain append wait until it commits. It rewrites no existing row, and builds three partial indexes on `records`, each of which reads the whole table once, so the run grows with the number of records. No backfill follows it.
 
-**Rolling back within a major takes the processes back, not the schema.** `helm rollback` runs no migrate Job, because the migration is a `pre-install,pre-upgrade` hook and rollback triggers neither; the older image comes up against the newer schema, which is the same mixed case as the upgrade and is safe for the same reason. On Compose, `restore.sh` does move the schema, because a dump and the schema it came from have to agree. What does not resolve itself either way is work the newer release scheduled: a worker on the older release carries no handler for a sweep the newer one added, so it fails those jobs rather than completing them, counts them on `agledger_maintenance_unknown_task_total`, and the pg-boss cron keeps minting them from the schedule the newer release wrote. Going forward again clears it.
+**Rolling back within a major takes the processes back, not the schema.** `helm rollback` runs no migrate Job, because the migration is a `pre-install,pre-upgrade` hook and rollback triggers neither; the older image comes up against the newer schema, which is the same mixed case as the upgrade and is safe for the same reason, with the one exception that paragraph makes: a record of a kind the newer release introduced (a permit, below). On Compose, `restore.sh` does move the schema, because a dump and the schema it came from have to agree. What does not resolve itself either way is work the newer release scheduled: a worker on the older release carries no handler for a sweep the newer one added, so it fails those jobs rather than completing them, counts them on `agledger_maintenance_unknown_task_total`, and the pg-boss cron keeps minting them from the schedule the newer release wrote. Going forward again clears it.
+
+**A release older than permits cannot read one.** A permit that is waiting, approved, redeemed, denied or revoked is a record in a status that release does not know. Once one exists, a process of a release without permits answers 500 `INTERNAL_ERROR` to a read of it and to every list or search page that would hold it: `GET /v1/records`, `GET /v1/records/search`, `GET /v1/admin/records`, the permit's own read and its audit export. `GET /v1/records/counts?groupBy=status` shows those permits under `status: null`. A permit that ran out of time is at `EXPIRED`, a status every release knows: that release reads it with 200, lists it, counts it under `EXPIRED` and shows `requestedBy: null`. Lists filtered to a Type that is not a permit Type, an agent's own list that holds none, new writes and the bulk export keep working, and `/v1/admin/system-health` reports healthy throughout. Nothing is lost, and going forward again restores every read. So:
+
+- register a permit Type, write a gate policy or create a permit only once `connectedVersions` on `GET /v1/admin/system-health` lists this release alone. Under `RollingUpdate`, a permit created partway through the rollout fails those reads on the pods still running the older release;
+- after the first permit, treat a rollback to a release without permits as a restore of the pre-upgrade backup, or accept those reads failing until you go forward again. `helm rollback` reports success either way, and no hook, note or health signal says a permit is present;
+- before rolling back to a release without permits, take the gate check out of every gateway that asks it. That release serves no gate routes, so each check answers 404 for gated and ungated requests alike, and a gateway that refuses when the check fails then refuses all traffic;
+- upgrade client libraries before the first gate policy or permit. A permit's `requestedBy` is an object, and a library released before permits declares a string: the Python `agledger` package 4.1.0 raises a validation error from every `records.list`, `list_all`, `search` and `get` that returns a permit, and `@agledger/sdk` 4.1.0 returns it under the wrong type. The gate opens permits by itself, so an integration that lists records with an admin key meets one as soon as a gate is on.
+
+**An upgrade adds no Type to an Org that exists.** Example Types are registered when an Org is created, so an Org from an earlier release does not hold the ones a later release ships, `permit-generic-v1` and `permit-http-request-v1` among them. A gate policy that names a Type the Org lacks is refused with 422 `gate_policy_type_not_permit`. One declared in the provisioning directory is refused the same way, and where the Org has no other list every gate check is then refused: the upgrade itself still reports success, and `GET /v1/admin/gate/policy` (`checksRefused`), `GET /v1/admin/provisioning/status` and `GET /v1/admin/system-health` say so. Register the Type from the manifest in the Server image, with `AGLEDGER_API_URL` set to the Server's URL and `ADMIN_KEY` to an org-admin key. On Compose, from the kit's `compose/` directory:
+
+```bash
+docker compose exec -T -e NODE_OPTIONS= agledger-api /nodejs/bin/node -e '
+  const m = require("/app/dist/src/static/schemas/permit-http-request-v1.json");
+  const keys = ["type","displayName","description","category","recordSchema","completionSchema","approval"];
+  console.log(JSON.stringify(Object.fromEntries(keys.map((k) => [k, m[k]]))));' |
+curl -s -X POST "$AGLEDGER_API_URL/v1/schemas" \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' --data-binary @-
+```
+
+On Kubernetes the same script runs in an api pod:
+
+```bash
+kubectl exec -n <ns> "$(kubectl get deploy -n <ns> -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api -o name | head -1)" -- \
+  env NODE_OPTIONS= /nodejs/bin/node -e '
+  const m = require("/app/dist/src/static/schemas/permit-http-request-v1.json");
+  const keys = ["type","displayName","description","category","recordSchema","completionSchema","approval"];
+  console.log(JSON.stringify(Object.fromEntries(keys.map((k) => [k, m[k]]))));' |
+curl -s -X POST "$AGLEDGER_API_URL/v1/schemas" \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' --data-binary @-
+```
+
+An org-admin key minted before the upgrade keeps the scopes it was minted with, so it lacks the scopes a later release added to its profile (`permits:approve` and `permits:redeem` on `admin-standard`), and minting a key that carries one answers 403 `SCOPE_ESCALATION`. A platform key rescopes it: `PATCH /v1/admin/api-keys/{keyId}` with `{"scopeProfile":"admin-standard"}`.
 
 ## Backups and point-in-time recovery
 
@@ -537,7 +580,16 @@ mounted backup volume wants. `upgrade.sh` writes its pre-upgrade archive and the
 the same place, so a checkout carries its own rollback material. Each archive is named
 `backup-<compose project>-<timestamp>.tar.gz` and `--keep` only counts and removes archives carrying
 this install's project name: several installs can share one `BACKUP_DIR` without one install's
-retention reaching another's files.
+retention reaching another's files. `--keep` never removes the archive the last upgrade recorded,
+whatever its age, until another upgrade records its own: it is the way back to the version in the
+rollback marker.
+
+Ctrl-C, SIGTERM or a dropped session leaves no partial archive behind. A run killed outright (SIGKILL,
+a power loss) leaves its unpacked dump and a `.tar.gz.partial`, and the next `backup.sh` of the same
+install removes them. If the killed run was on another host that shares the directory, or the host has
+restarted since, that happens once the files are a day old. When the killed run had already finished its
+archive, `backup.sh` keeps the unpacked directory of the same name and says so, because you may have
+unpacked it yourself. It holds a dump of the whole database, so delete it when you do not need it.
 
 Restoring is `./scripts/restore.sh <archive>`. Each archive `backup.sh` writes records the version it
 was taken from, so the restore returns the install to that version before starting it. An archive
@@ -774,10 +826,17 @@ creation instant, plus every unexpired consumed single-use token, and re-applies
 restored schema is current. The counts go into the restore marker and onto the `RESTORE_EPOCH`
 entry. A credential created after the backup is not in the restored database, so there is nothing
 to revoke and the run says how many it skipped. What this cannot cover is a restore onto a host
-whose previous database is gone, since there is no record left to read. A database that holds
+whose previous database is gone, since there is no record left to read. A run that stops after
+its drop has already written what it read beside the archives (`revocations-<project>-<run>.ndjson`
+and an `.archive` file naming the archive). The next run of `restore.sh` on that archive replays
+it when the database it finds is empty or is one it can read revocations out of; in every other
+case the run names the file and the command that replays it. Leave both files in place until a run
+reports the revocations replayed. A database that holds
 AGLedger data and cannot be read stops the run before the drop, with the read's error and its
-cause; `--skip-revocations` goes on without them. A read that cannot show the database carried on
-from the backup takes nothing across and the restore goes on, saying so: the database is another
+cause; `--skip-revocations` goes on without them. On an external database the read connects with
+`DATABASE_URL_MIGRATE` when it is set, from the migrate service, so it sees the CA that service
+mounts, and with `DATABASE_URL` from the API service otherwise. A read that cannot show the
+database carried on from the backup takes nothing across and the restore goes on, saying so: the database is another
 one, the archive records no position to compare, or the installed image is 2.0.0 or 2.1.0, which
 cannot compare the position this archive records. In each case the closing notes then
 name the one-off command that lists what can authenticate against the restored database

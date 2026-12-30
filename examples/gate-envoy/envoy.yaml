@@ -1,0 +1,136 @@
+# Envoy asks AGLedger's gate check before it forwards a request.
+# docker-compose.yml fills in __GATE_KEY__, __AGLEDGER_HOST__ and __AGLEDGER_PORT__.
+static_resources:
+  listeners:
+    - name: public
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 10000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: public
+                # Below the Server's own limit on a request head, so that a longer
+                # one is refused here, as the client's.
+                max_request_headers_kb: 32
+                # What Envoy forwards is what the gate checked: leave the path as
+                # it was sent, and let the gate refuse one with two readings.
+                path_with_escaped_slashes_action: KEEP_UNCHANGED
+                # `X_Authenticated_Subject` is another header to Envoy and the
+                # same one to an API that folds underscores (CGI, WSGI), so a
+                # client's is dropped before any filter reads the request.
+                common_http_protocol_options:
+                  headers_with_underscores_action: DROP_HEADER
+                early_header_mutation_extensions:
+                  - name: envoy.http.early_header_mutation.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                      mutations:
+                        # Set by the gate on a request it allowed under a permit.
+                        - remove: agledger-permit-id
+                        - remove: x-envoy-auth-partial-body
+                        # DEMO IDENTITY. Every caller is the same made-up user.
+                        # Replace these two with an authentication filter placed
+                        # before ext_authz; README.md shows jwt_authn. Whatever
+                        # sets them must overwrite what the client sent.
+                        - append:
+                            header: { key: x-authenticated-subject, value: "user:demo@example.com" }
+                            append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                        - append:
+                            header: { key: x-authenticated-issuer, value: "https://demo-idp.example.com" }
+                            append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                # Envoy relays no body of a 5xx from the check, so the body of the
+                # one a client gets when the Server refuses the gate key, fails or
+                # cannot be reached is written here. UAEX marks an ext_authz answer.
+                local_reply_config:
+                  mappers:
+                    - filter:
+                        and_filter:
+                          filters:
+                            - response_flag_filter: { flags: [UAEX] }
+                            - status_code_filter: { comparison: { op: EQ, value: { default_value: 503, runtime_key: gate_unavailable_status } } }
+                      body_format_override:
+                        content_type: application/problem+json
+                        json_format:
+                          type: /problems/gate-unavailable
+                          title: Approval Service Unavailable
+                          status: 503
+                          error: GATE_UNAVAILABLE
+                          instance: "%PATH(NQ)%"
+                          detail: The approval service refused the gateway or did not answer it; this is not a problem with your request. It has not run.
+                          recoveryHint: Send the same request again later. If it keeps failing, report it to the operator of this API.
+                          retryable: true
+                http_filters:
+                  - name: envoy.filters.http.ext_authz
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      # No answer from the Server is a refusal.
+                      failure_mode_allow: false
+                      status_on_error: { code: ServiceUnavailable }
+                      with_request_body:
+                        max_request_bytes: 65536
+                        allow_partial_message: false
+                        pack_as_bytes: false
+                      # Sent on the check beside the method, path, Host and
+                      # Content-Length. Name every header the gate policy uses,
+                      # in `boundHeaders` and in `caller`.
+                      allowed_headers:
+                        patterns:
+                          # For matching log lines only; the gate decides nothing on it.
+                          - exact: x-request-id
+                          - exact: content-type
+                          - exact: x-authenticated-subject
+                          - exact: x-authenticated-issuer
+                      # The client's own credential stays between it and the API.
+                      disallowed_headers:
+                        patterns:
+                          - exact: authorization
+                          - exact: cookie
+                      http_service:
+                        path_prefix: /v1/gate/check
+                        server_uri:
+                          uri: http://agledger
+                          cluster: agledger
+                          timeout: 5s
+                        authorization_request:
+                          headers_to_add:
+                            - { key: authorization, value: "Bearer __GATE_KEY__" }
+                        authorization_response:
+                          allowed_upstream_headers:
+                            patterns:
+                              - exact: agledger-permit-id
+                          # A refusal's body always reaches the client. These are
+                          # the headers that do.
+                          allowed_client_headers:
+                            patterns:
+                              - exact: content-type
+                              - exact: retry-after
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  virtual_hosts:
+                    - name: api
+                      domains: ["*"]
+                      routes:
+                        # No retry_policy: an approval covers one delivery, and a
+                        # retry upstream would perform the action again under it.
+                        - match: { prefix: / }
+                          route: { cluster: api }
+
+  clusters:
+    - name: api
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: api
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: api, port_value: 8080 } } }
+    - name: agledger
+      type: STRICT_DNS
+      load_assignment:
+        cluster_name: agledger
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: __AGLEDGER_HOST__, port_value: __AGLEDGER_PORT__ } } }

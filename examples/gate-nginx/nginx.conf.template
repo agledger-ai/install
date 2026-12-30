@@ -1,0 +1,115 @@
+# NGINX asks AGLedger's gate check before it forwards a request.
+# The container fills in the gate key and the Server's address as it starts.
+
+# auth_request keeps the body of a refusal to itself, so the one the client
+# reads is written below, from what the gate says in response headers.
+map $gate_problem $gate_title {
+    /problems/approval-required   "Approval Required";
+    /problems/approval-denied     "Approval Denied";
+    /problems/approval-queue-full "Approval Queue Full";
+    /problems/caller-unidentified "Caller Unidentified";
+    /problems/request-refused     "Request Refused";
+    /problems/rate-limit-exceeded "Rate Limit Exceeded";
+    default                       "Action Not Approvable";
+}
+map $gate_problem $gate_detail {
+    /problems/approval-required   "This action needs approval before it can run, and it has not run. An approver has been asked to decide on it, as permit $gate_permit_id. Tell whoever you are acting for and give them that id: the decision is a person's, and sending more often does not bring it sooner. Send the same request again after it is approved, with the same method, path, query and Content-Type: a change to any of those is another action that asks the approver again. A request for approval lapses when nobody decides it, and one sent after that asks again.";
+    /problems/approval-denied     "An approver denied this action. It has not run, and it must not be carried out another way. Do not send it again, and do not send a changed request in its place, unless the person who approves tells you to.";
+    /problems/approval-queue-full "This caller already has as many actions waiting for approval as are allowed at once, so no approval was asked for this one. It has not run.";
+    /problems/caller-unidentified "This action needs approval, and who is asking is not known, so none was asked for. It has not run.";
+    /problems/request-refused     "This request was refused before it reached the API: its path, query or a header can be read in more than one way, its query carries a credential, a path segment holds too many dots, or it carries a body where none is taken. It has not run.";
+    /problems/rate-limit-exceeded "More decisions are being asked for than are allowed at once, so this request was not decided. It has not run.";
+    default                       "This request needs an approval, and no approval could be asked for it as it was sent. It has not run.";
+}
+map $gate_problem $gate_retryable {
+    /problems/approval-required   true;
+    /problems/approval-queue-full true;
+    /problems/rate-limit-exceeded true;
+    default                       false;
+}
+# Members the gate does not always send.
+map $gate_permit_id $gate_permit_member {
+    "~^[0-9a-f-]+$" ',"permitId":"$gate_permit_id"';
+    default         "";
+}
+map $gate_retry_after $gate_retry_member {
+    "~^[0-9]+$" ',"retryAfterSeconds":$gate_retry_after';
+    default     "";
+}
+
+server {
+    listen 10000;
+    server_tokens off;
+    # Below the Server's own limit on a request head, so that a longer one is
+    # refused here, as the client's.
+    large_client_header_buffers 4 8k;
+
+    # One location, so that every request is asked about. auth_request on some
+    # locations alone would leave which requests are gated to how NGINX matches
+    # a path; the gate policy decides that, on more spellings than NGINX folds.
+    location / {
+        auth_request /_gate;
+        auth_request_set $gate_permit_id   $upstream_http_agledger_permit_id;
+        auth_request_set $gate_problem     $upstream_http_agledger_gate_problem;
+        auth_request_set $gate_retry_after $upstream_http_retry_after;
+        # 403 is a refusal. 500 is what auth_request makes of any other answer
+        # and of none. A 403 or 500 of the API's own is not caught by these.
+        error_page 403 = @gate_refused;
+        error_page 500 = @gate_unavailable;
+
+        # No URI on proxy_pass: the API gets the path as it was sent, which is
+        # the one the gate was asked about.
+        proxy_pass http://api:8080;
+        # An approval covers one delivery. The default sends some requests again.
+        proxy_next_upstream off;
+        proxy_set_header Host $http_host;
+        # Each header the policy binds, as the gate saw it.
+        proxy_set_header Content-Type $http_content_type;
+        # DEMO IDENTITY. Every caller is the same made-up user. Replace both
+        # values here and in /_gate; README.md says how.
+        proxy_set_header X-Authenticated-Subject "user:demo@example.com";
+        proxy_set_header X-Authenticated-Issuer "https://demo-idp.example.com";
+        # Empty, and so removed, on a request that needed no approval.
+        proxy_set_header AGLedger-Permit-Id $gate_permit_id;
+    }
+
+    location = /_gate {
+        internal;
+        # Every refusal comes back as 403, which auth_request understands.
+        proxy_pass http://${AGLEDGER_HOST}:${AGLEDGER_PORT}/v1/gate/forward-auth/basic;
+        proxy_method GET;
+        proxy_next_upstream off;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 5s;
+        # The body is not read yet when the gate is asked, and is never sent.
+        proxy_pass_request_body off;
+        # Nothing of the client's goes along but what is named here.
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Authorization "Bearer ${GATE_KEY}";
+        proxy_set_header X-Forwarded-Method $request_method;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+        # Every header the gate policy uses, in `boundHeaders` and in `caller`.
+        proxy_set_header Content-Type $http_content_type;
+        proxy_set_header X-Authenticated-Subject "user:demo@example.com";
+        proxy_set_header X-Authenticated-Issuer "https://demo-idp.example.com";
+    }
+
+    location @gate_refused {
+        # The gate refused the gateway's own key, or could not decide.
+        if ($gate_problem = /problems/gate-unavailable) {
+            return 503 '{"type":"/problems/gate-unavailable","title":"Approval Service Unavailable","status":503,"detail":"The approval service refused the gateway or could not decide; this is not a problem with your request. It has not run.","retryable":true}\n';
+        }
+        default_type application/problem+json;
+        add_header Retry-After $gate_retry_after always;
+        add_header Cache-Control no-store always;
+        return 403 '{"type":"$gate_problem","title":"$gate_title","status":403,"detail":"$gate_detail","retryable":$gate_retryable$gate_permit_member$gate_retry_member}\n';
+    }
+
+    location @gate_unavailable {
+        default_type application/problem+json;
+        add_header Cache-Control no-store always;
+        return 503 '{"type":"/problems/gate-unavailable","title":"Approval Service Unavailable","status":503,"detail":"The approval service did not answer the gateway; this is not a problem with your request. It has not run.","retryable":true}\n';
+    }
+}

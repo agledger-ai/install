@@ -46,7 +46,7 @@ set -euo pipefail
 # After a FAIL line, re-run with --chain-key and the key that line printed.
 # =============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"

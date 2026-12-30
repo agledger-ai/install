@@ -840,8 +840,7 @@ Mounts each subdirectory from its ConfigMap.
 {{- define "agledger.provisioningVolumeMounts" -}}
 {{- if (.Values.provisioning).enabled }}
 {{- /* Keep in sync with provisioningVolumes and provisioning-configmap.yaml */ -}}
-{{- $subdirs := list "orgs" "agents" "webhooks" "schemas" }}
-{{- range $subdir := $subdirs }}
+{{- range $subdir := list "orgs" "agents" "webhooks" "schemas" "gate-policies" }}
 - name: provisioning-{{ $subdir }}
   mountPath: {{ $.Values.provisioning.configPath }}/{{ $subdir }}
   readOnly: true
@@ -854,7 +853,7 @@ Mounts each subdirectory from its ConfigMap.
        subPath projection, so an operator editing the ConfigMap and calling
        POST /v1/admin/provisioning/reload read the original bytes for the life
        of the pod and got a 200 with a clean report. A whole-directory mount at
-       the ROOT is not an option either, since it would shadow the four
+       the ROOT is not an option either, since it would shadow the
        subdirectory mounts above; its own subdirectory is what leaves both
        working. Rendered only when there is content to project. */}}
 {{- if or (($.Values.provisioning).trustedIssuers) ((($.Values.provisioning).existingConfigMaps | default dict).trustedIssuers) }}
@@ -877,10 +876,11 @@ Two modes per subdirectory:
 {{- if (.Values.provisioning).enabled }}
 {{- $chartCM := include "agledger.provisioningConfigMapName" . }}
 {{- /* Keep in sync with provisioningVolumeMounts and provisioning-configmap.yaml */ -}}
-{{- $subdirs := list "orgs" "agents" "webhooks" "schemas" }}
-{{- range $subdir := $subdirs }}
-{{- $existingCM := index (($.Values.provisioning).existingConfigMaps | default dict) $subdir }}
-{{- $inline := index $.Values.provisioning $subdir }}
+{{- /* values key -> subdirectory */ -}}
+{{- $subdirs := dict "orgs" "orgs" "agents" "agents" "webhooks" "webhooks" "schemas" "schemas" "gatePolicies" "gate-policies" }}
+{{- range $field, $subdir := $subdirs }}
+{{- $existingCM := index (($.Values.provisioning).existingConfigMaps | default dict) $field }}
+{{- $inline := index $.Values.provisioning $field }}
 - name: provisioning-{{ $subdir }}
   {{- if $existingCM }}
   configMap:
@@ -904,7 +904,7 @@ Two modes per subdirectory:
     but it must be empty. Mounting the chart ConfigMap here without an `items`
     filter projects EVERY key into it: `kubelet` treats an empty items list the
     same as an absent one, so a chart with orgs and nothing else would put
-    orgs--my-corp.yaml into agents/, webhooks/ and schemas/ as well, and the
+    orgs--my-corp.yaml into every other subdirectory as well, and the
     Server would report missing-array failures against files the operator
     never wrote.
   */}}

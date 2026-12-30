@@ -103,7 +103,8 @@ SELF="$(installer_command "$0")"
 
 info()  { echo "  [*] $*"; }
 error() { echo "  [!] $*" >&2; }
-fatal() { echo "  [!] $*" >&2; exit 1; }
+EXIT_EXPLAINED=false
+fatal() { EXIT_EXPLAINED=true; echo "  [!] $*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
@@ -341,8 +342,323 @@ fi
 #
 # Created here rather than at the first write because the release-values
 # snapshot below lands in it, and that snapshot can carry a database password.
-SECRET_DIR=$(mktemp -d)
-trap 'rm -rf "$SECRET_DIR"' EXIT
+SECRET_DIR=""
+
+# How far this run got, for the report a stopped run ends with: `before` (helm
+# has not been started), `helm`, `applied` (helm returned success and the pods
+# are being waited on), `finished` (only the closing summary is left).
+RUN_STAGE=before
+INTERRUPTED=false
+NAMESPACE_CREATED=false
+# True while the key-generation pod may exist. Its log holds the key it made.
+KEYGEN_POD=false
+# True while helm's captured output has not been put on screen.
+HELM_OUTPUT_PENDING=false
+VAULT_KEY=""
+# The release as it stood before helm ran.
+PRIOR_REVISION=""
+LAST_DEPLOYED_REVISION=""
+RELEASE_ON_EXISTING_SECRET=false
+
+# Run "$@" for at most $1 seconds, for a signal or EXIT handler. Returns its
+# status, or 124 when it was given up on.
+#
+# In a process group of its own (`set -m`), so a second Ctrl-C at the terminal
+# does not reach it: kubectl and helm install their own signal handling, which
+# an ignored signal in this shell does not prevent. stdin is /dev/null because
+# a background group that reads the terminal stops, and because under
+# `curl | bash` stdin is this script.
+run_bounded() {
+  local limit="$1" pid deadline status=0
+  shift
+  set -m
+  "$@" </dev/null &
+  pid=$!
+  set +m
+  deadline=$(( SECONDS + limit ))
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      # KILL, because a handler that ignores TERM passes that on to what it runs.
+      kill -KILL -- "-${pid}" 2>/dev/null || true
+      return 124
+    fi
+    sleep 0.1
+  done
+  wait "$pid" 2>/dev/null || status=$?
+  return "$status"
+}
+
+# What helm records for the release, into RECORD_STATUS and RECORD_REVISION.
+# Returns 0 when there is a record, 1 when helm says there is none, and 2 when
+# it could not say, with helm's error in RECORD_ERROR. helm exits 1 for a
+# missing release and for an unreachable cluster alike, so its message is what
+# tells them apart. "$@" is an optional prefix (`run_bounded 10`).
+read_release_record() {
+  local status_out="${SECRET_DIR}/release-status" rc=0
+  RECORD_STATUS="" RECORD_REVISION="" RECORD_ERROR=""
+  "$@" helm status "$RELEASE" --namespace "$NAMESPACE" >"$status_out" 2>"${status_out}.err" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    RECORD_STATUS="$(sed -n 's/^STATUS: *//p' "$status_out" | head -1 || true)"
+    RECORD_REVISION="$(sed -n 's/^REVISION: *//p' "$status_out" | head -1 || true)"
+    return 0
+  fi
+  if grep -q 'release: not found' "${status_out}.err" 2>/dev/null; then return 1; fi
+  RECORD_ERROR="$(tail -1 "${status_out}.err" 2>/dev/null || true)"
+  return 2
+}
+
+# The release's own Secret holding VAULT_SIGNING_KEY, by the instance label the
+# chart puts on everything it makes. Empty for `secrets.existingSecret`, which
+# the operator owns and the chart does not label.
+vault_key_secret() {
+  kubectl get secret --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" \
+    -o jsonpath='{range .items[?(@.data.VAULT_SIGNING_KEY)]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+    | head -1 || true
+}
+
+# The same, telling a cluster that did not answer (non-zero) from one that
+# holds none (zero, and no output).
+vault_key_secret_or_fail() {
+  kubectl get secret --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" \
+    -o jsonpath='{range .items[?(@.data.VAULT_SIGNING_KEY)]}{.metadata.name}{"\n"}{end}'
+}
+
+# The key generated above is in the release Secret now and nowhere on screen,
+# and the summary that prints it is not reached when the run stops short of it.
+# $1 names that Secret when the caller has already asked for it.
+report_unsaved_vault_key() {
+  if [[ -n "$VAULT_KEY" ]]; then
+    VAULT_KEY_SECRET="${1:-$(vault_key_secret)}"
+    echo "  [!] The vault signing key this run generated is stored in Secret ${VAULT_KEY_SECRET:-<name from: kubectl get secret -n $NAMESPACE -l app.kubernetes.io/instance=$RELEASE>}." >&2
+    echo "      Save it before anything else: kubectl get secret ${VAULT_KEY_SECRET:-<name>} -n $NAMESPACE -o jsonpath='{.data.VAULT_SIGNING_KEY}' | base64 --decode" >&2
+    echo "      Running this installer again reuses that key and prints it." >&2
+    if [[ -n "${VAULT_KEY_PIN:-}" ]]; then
+      echo "      Its pin (not secret; give it to anyone who verifies this install offline): ${VAULT_KEY_PIN}" >&2
+    fi
+  elif [[ -n "${REUSED_VAULT_KEY:-}" && -n "${VAULT_KEY_PIN:-}" ]]; then
+    echo "  [!] The vault signing key pin of the key this release already holds (not secret; give it to anyone who verifies this install offline): ${VAULT_KEY_PIN}" >&2
+  fi
+}
+
+# Where the key this run generated is, on a run that stopped before its summary:
+# in the release's Secret, or in none, or the cluster did not say.
+report_generated_key() {
+  local found="${SECRET_DIR}/key-secret"
+  [[ -n "$VAULT_KEY" ]] || return 0
+  if ! run_bounded 10 vault_key_secret_or_fail >"$found" 2>/dev/null; then
+    echo "  [!] The cluster did not answer whether it holds the vault signing key this run generated." >&2
+    echo "      If a Secret listed by this command holds VAULT_SIGNING_KEY, that is the only copy: keep it." >&2
+    echo "        kubectl get secret -n $NAMESPACE -l app.kubernetes.io/instance=$RELEASE" >&2
+  elif [[ -s "$found" ]]; then
+    report_unsaved_vault_key "$(head -1 "$found")"
+  else
+    echo "  [!] No Secret of this release holds the vault signing key this run generated, so no pod can have" >&2
+    echo "      signed with it, and there is nothing to save." >&2
+  fi
+}
+
+# The command that writes the chart's Secret back from helm's own record of
+# revision $1. The chart applies its Secret as a hook, which helm deletes and
+# creates again on every upgrade, so a helm killed between the two leaves a
+# release whose Secret is only in that record. The selector picks the hooks
+# that are not Jobs: the Secret, and the ConfigMap and ServiceAccount beside it.
+print_restore_secret() {
+  echo "    helm get hooks ${RELEASE} --namespace ${NAMESPACE} --revision $1 \\" >&2
+  echo "      | kubectl apply --namespace ${NAMESPACE} -f - -l 'app.kubernetes.io/instance=${RELEASE},!app.kubernetes.io/component'" >&2
+}
+
+# A release helm left pending, and the commands that clear it. helm refuses
+# every upgrade of one, so no re-run of this installer gets past it.
+# $1 = status, $2 = revision, $3 = true when the chart's Secret is known to be
+# missing.
+report_pending_record() {
+  local status="$1" revision="$2" secret_missing="${3:-false}" kind=secret
+  echo "" >&2
+  echo "  helm records release '${RELEASE}' as ${status} (revision ${revision:-unknown}) in namespace '${NAMESPACE}':" >&2
+  echo "  an install, upgrade or rollback of it started and never recorded an end. helm refuses" >&2
+  echo "  every upgrade of the release until that is cleared." >&2
+  echo "" >&2
+  echo "  If another helm run is still working on it, let that finish. If none is:" >&2
+  echo "" >&2
+  if [[ "$secret_missing" == true ]]; then
+    echo "  First write the release's Secret back. The cluster no longer has it, and helm's record" >&2
+    echo "  of this revision holds the vault signing key and the database password that were in it:" >&2
+    echo "" >&2
+    print_restore_secret "${revision:-<revision>}"
+    echo "" >&2
+    echo "  Then clear the record:" >&2
+    echo "" >&2
+  fi
+  if [[ -n "$LAST_DEPLOYED_REVISION" ]]; then
+    echo "    helm rollback ${RELEASE} ${LAST_DEPLOYED_REVISION} --namespace ${NAMESPACE}" >&2
+    echo "" >&2
+    echo "  That returns the release to revision ${LAST_DEPLOYED_REVISION}, the last one deployed. A migration" >&2
+    echo "  that already ran stays applied." >&2
+  else
+    case "${HELM_DRIVER:-secret}" in
+      configmap|configmaps) kind=configmap ;;
+    esac
+    echo "    kubectl delete ${kind} sh.helm.release.v1.${RELEASE}.v${revision:-<revision>} --namespace ${NAMESPACE}" >&2
+    echo "" >&2
+    echo "  helm lists no deployed revision of this release, so there is none to roll back to. That" >&2
+    echo "  command removes helm's record of the attempt and nothing it created: the Secret with" >&2
+    echo "  the vault signing key and any database volume stay, and the next run takes them over." >&2
+    echo "  Do not helm uninstall instead: on bundled PostgreSQL that deletes the database volume." >&2
+  fi
+  echo "" >&2
+  echo "  Then run this installer again with the same arguments:" >&2
+  echo "    ${SELF} <the same arguments>" >&2
+}
+
+# report_pending_record for a release this run found pending after it started
+# helm. Whether the chart's Secret survived decides which commands are safe, so
+# with no answer to that it prints none.
+report_left_pending() {
+  local found="${SECRET_DIR}/chart-secret" missing=false
+  if ! operator_named secrets.existingSecret && ! values_files_declare declares_existing_secret \
+     && ! { [[ "$RELEASE_EXISTS" == true ]] && [[ "$RELEASE_ON_EXISTING_SECRET" == true ]]; }; then
+    if ! run_bounded 10 chart_secret >"$found" 2>/dev/null; then
+      echo "  [!] helm left release '${RELEASE}' ${RECORD_STATUS}, and refuses every upgrade of it until that is cleared." >&2
+      echo "      Run this installer again once the cluster answers: it prints the command that clears it." >&2
+      return 0
+    fi
+    [[ -s "$found" ]] || missing=true
+  fi
+  report_pending_record "$RECORD_STATUS" "$RECORD_REVISION" "$missing"
+}
+
+# Where a run that stopped without explaining itself leaves the install. Every
+# cluster call is bounded: the API server may be what stopped answering.
+stopped_standing() {
+  local rc=0
+  case "$RUN_STAGE" in
+    before)
+      echo "  [!] This run had not started helm, so it changed nothing in release '${RELEASE}' (namespace '${NAMESPACE}')." >&2
+      if [[ "$NAMESPACE_CREATED" == true ]]; then
+        echo "      It had created the namespace, which stays." >&2
+      fi
+      if [[ -n "$VAULT_KEY" ]]; then
+        echo "      The vault signing key it generated went nowhere and is discarded; the next run makes another." >&2
+      fi
+      echo "      To install, run it again with the same arguments:" >&2
+      echo "        ${SELF} <the same arguments>" >&2
+      return 0 ;;
+    finished)
+      echo "  [!] The install had finished; only its closing summary was cut short." >&2
+      report_generated_key
+      echo "      Running this installer again changes nothing it already applied, and prints the summary:" >&2
+      echo "        ${SELF} <the same arguments>" >&2
+      return 0 ;;
+    applied)
+      echo "  [!] helm had finished: its manifests are applied. This run ended while it was waiting for the" >&2
+      echo "      migration or the pods, which carry on in the cluster without it. Whether they are up:" >&2
+      echo "        kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}" >&2
+      report_generated_key
+      echo "      Running this installer again waits for them and prints the closing steps:" >&2
+      echo "        ${SELF} <the same arguments>" >&2
+      return 0 ;;
+  esac
+
+  read_release_record run_bounded 10 || rc=$?
+  if [[ "$rc" -eq 2 ]]; then
+    echo "  [!] This run ended while helm was working on release '${RELEASE}', and the cluster did not answer" >&2
+    echo "      how helm left it${RECORD_ERROR:+ (${RECORD_ERROR})}. Ask it before anything else:" >&2
+    echo "        helm status ${RELEASE} --namespace ${NAMESPACE}" >&2
+    echo "      Then run this installer again with the same arguments. If helm left the release pending, that" >&2
+    echo "      run says so and prints the command that clears it." >&2
+  elif [[ "$rc" -eq 1 ]]; then
+    echo "  [!] helm has no record of release '${RELEASE}', so it applied nothing. Run this installer again with" >&2
+    echo "      the same arguments: ${SELF} <the same arguments>" >&2
+  elif [[ -n "$PRIOR_REVISION" && "$RECORD_REVISION" == "$PRIOR_REVISION" ]]; then
+    echo "  [!] helm had not recorded a new revision: release '${RELEASE}' is still at revision ${RECORD_REVISION} (${RECORD_STATUS})." >&2
+    echo "      Run this installer again with the same arguments: ${SELF} <the same arguments>" >&2
+  else
+    case "$RECORD_STATUS" in
+      pending-*)
+        report_left_pending ;;
+      deployed)
+        echo "  [!] helm records revision ${RECORD_REVISION} of release '${RELEASE}' as deployed: its manifests are applied. This" >&2
+        echo "      run did not wait for the pods. Run it again to do that, with the same arguments:" >&2
+        echo "        ${SELF} <the same arguments>" >&2 ;;
+      *)
+        echo "  [!] helm records revision ${RECORD_REVISION:-unknown} of release '${RELEASE}' as ${RECORD_STATUS:-in a state it did not name}. A Job it had started" >&2
+        echo "      (the migration, the database check) can still be running. Nothing has to be removed: run" >&2
+        echo "      this installer again with the same arguments, and it carries on from there:" >&2
+        echo "        ${SELF} <the same arguments>" >&2 ;;
+    esac
+  fi
+  report_generated_key
+}
+
+cleanup() {
+  # Capture first: anything run before this read would overwrite $?.
+  local status=$?
+  # A signal in here would restart the handler, or end it before it has said
+  # where things stand.
+  trap '' INT TERM HUP PIPE
+  set +e
+  if [[ "$HELM_OUTPUT_PENDING" == true ]]; then
+    cat "${SECRET_DIR}/helm.out"
+    cat "${SECRET_DIR}/helm.err" >&2
+  fi
+  # The key files go before anything that can take time. The directory made in
+  # their place holds only what helm and kubectl answer below.
+  [[ -n "$SECRET_DIR" ]] && rm -rf "$SECRET_DIR"
+  SECRET_DIR="$(mktemp -d 2>/dev/null)"
+  if [[ "$KEYGEN_POD" == true ]]; then
+    if ! run_bounded 15 kubectl delete pod agledger-keygen --namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1; then
+      echo "  [!] The key-generation pod could not be deleted, and its log holds the private key it made. Delete it:" >&2
+      echo "        kubectl delete pod agledger-keygen --namespace ${NAMESPACE} --ignore-not-found" >&2
+    fi
+  fi
+  if [[ "$INTERRUPTED" == true ]] || [[ "$status" -ne 0 && "$EXIT_EXPLAINED" != true ]]; then
+    stopped_standing
+  fi
+  [[ -n "$SECRET_DIR" ]] && rm -rf "$SECRET_DIR"
+  return 0
+}
+trap cleanup EXIT
+
+# INT, TERM, HUP (a dropped SSH session) and PIPE (the reader of a piped run is
+# gone) all end the run through `exit`, so the EXIT trap runs with a non-zero
+# status. PIPE is ignored from here on: a failed write must not end the script
+# before that trap has run to its end.
+handle_signal() {
+  trap '' INT TERM HUP PIPE
+  set +e
+  INTERRUPTED=true
+  echo "" >&2
+  if [[ "$1" == PIPE ]]; then
+    echo "  [!] Interrupted: what was reading this run's output is gone." >&2
+  else
+    echo "  [!] Interrupted ($1)." >&2
+  fi
+  exit "$2"
+}
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal HUP 129' HUP
+trap 'handle_signal PIPE 141' PIPE
+
+# A run ended by KILL or a power loss runs no trap and leaves its directory,
+# private key included. The name carries the pid of the run that made it, so one
+# that is still going keeps its own.
+remove_stale_secret_dirs() {
+  local dir pid
+  for dir in "${TMPDIR:-/tmp}"/agledger-helm-install.*.*; do
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || continue
+    pid="${dir##*/agledger-helm-install.}"
+    pid="${pid%%.*}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$pid" 2>/dev/null && continue
+    [[ -n "$(find "$dir" -prune -mmin +60 2>/dev/null)" ]] || continue
+    rm -rf "$dir"
+    info "Removed ${dir}, left by a run that was killed. It can hold a private key."
+  done
+}
+remove_stale_secret_dirs
+
+SECRET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agledger-helm-install.$$.XXXXXX")
 chmod 700 "$SECRET_DIR"
 # mktemp honours TMPDIR, and the path ends up inside a `--set-file` argument.
 # helm's own strvals parser splits that argument on commas and reads a
@@ -367,7 +683,15 @@ RELEASE_EXISTS=false
 RELEASE_VALUES="${SECRET_DIR}/release-values.yaml"
 : > "$RELEASE_VALUES"
 chmod 600 "$RELEASE_VALUES"
-if helm status "$RELEASE" --namespace "$NAMESPACE" >/dev/null 2>&1 \
+# "No such release" is helm's own answer and nothing else's: an API server that
+# timed out or a refused read, taken for a first install, generates a vault key
+# and drops the release's values over a live chain.
+RECORD_RC=0
+read_release_record || RECORD_RC=$?
+if [[ "$RECORD_RC" -eq 2 ]]; then
+  fatal "helm could not say whether release '${RELEASE}' exists in namespace '${NAMESPACE}', and installing over one that does would replace the key its chain is signed with. Nothing was changed. helm said: ${RECORD_ERROR:-nothing}. Check: helm status ${RELEASE} --namespace ${NAMESPACE}"
+fi
+if [[ "$RECORD_RC" -eq 0 ]] \
    && ! helm list --namespace "$NAMESPACE" --uninstalled -q 2>/dev/null | grep -qx -- "$RELEASE"; then
   # `helm status` also succeeds for a release left behind by
   # `helm uninstall --keep-history`: the name and the revision history survive,
@@ -398,6 +722,42 @@ fi
 # business asking for one or generating one. Always false on a first install.
 release_declares() {
   [[ "$RELEASE_EXISTS" == true ]] && "$@" "$RELEASE_VALUES"
+}
+
+# `secrets.existingSecret:` or `secrets.vaultSigningKey:` with a value, under the
+# top-level `secrets:` block. Same shape as the issuer matcher, and for the same
+# reason: `existingSecret` also appears under `postgres` and under `ingress.tls`.
+declares_secrets_key() {
+  awk '
+    /^[^[:space:]#]/ { top = $0; sub(/:.*/, "", top) }
+    top == "secrets" && /^[[:space:]]+(existingSecret|vaultSigningKey):[[:space:]]*[^[:space:]#]/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1" 2>/dev/null
+}
+
+declares_existing_secret() {
+  awk '
+    /^[^[:space:]#]/ { top = $0; sub(/:.*/, "", top) }
+    top == "secrets" && /^[[:space:]]+existingSecret:[[:space:]]*[^[:space:]#]/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1" 2>/dev/null
+}
+# Custody by KMS: the process holds no key, and the chart refuses a vault
+# signing key beside the ARN.
+declares_kms_key() {
+  awk '
+    /^[^[:space:]#]/ { top = $0; sub(/:.*/, "", top) }
+    top == "signing" && /^[[:space:]]+kmsKeyArn:[[:space:]]*[^[:space:]#"'"'"']/ { found = 1 }
+    top == "signing" && /^[[:space:]]+kmsKeyArn:[[:space:]]*["'"'"'][^"'"'"']/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1" 2>/dev/null
+}
+
+# The Secret the chart manages for this release, or empty. Non-zero when the
+# cluster did not answer.
+chart_secret() {
+  kubectl get secret --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" \
+    -o jsonpath='{range .items[?(@.data.API_KEY_SECRET)]}{.metadata.name}{"\n"}{end}' 2>/dev/null
 }
 
 # The database TLS CA cert path a values file names under
@@ -533,6 +893,24 @@ revision_chart_version() {
 # means. That state refuses below and `report_pending_state` names the way out.
 ATTEMPTED_STATUSES='failed|pending-install|pending-upgrade|pending-rollback|superseded'
 
+# helm refuses an upgrade of a pending release before it runs a single hook, so
+# this run would spend a version lookup and a signature check to be told so.
+if [[ "$RELEASE_EXISTS" == true ]]; then
+  PRIOR_REVISION="$RECORD_REVISION"
+  LAST_DEPLOYED_REVISION="$(release_revision deployed)"
+  if declares_existing_secret "$RELEASE_VALUES"; then RELEASE_ON_EXISTING_SECRET=true; fi
+  if [[ "$RECORD_STATUS" == pending-* ]]; then
+    SECRET_MISSING=false
+    if [[ "$RELEASE_ON_EXISTING_SECRET" != true ]]; then
+      FOUND_SECRET="$(chart_secret)" \
+        || fatal "Release '${RELEASE}' is ${RECORD_STATUS}, and the cluster did not answer whether its Secret is still there, which decides how to clear that safely. Check: kubectl get secret --namespace ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}, then run this installer again."
+      [[ -n "$FOUND_SECRET" ]] || SECRET_MISSING=true
+    fi
+    report_pending_record "$RECORD_STATUS" "$RECORD_REVISION" "$SECRET_MISSING"
+    fatal "This run changed nothing."
+  fi
+fi
+
 # On an existing release, a run with no --version must not silently move the
 # chart/image version. Nothing else in this script sets --version in that
 # case: helm's own OCI resolution defaults an unset --version to the newest
@@ -584,7 +962,11 @@ fi
 # and an enclave that cannot reach it would wait out the timeout to learn a
 # version its own registry may not even carry. There the operator names it.
 if [[ -z "$VERSION" ]] && [[ "$CHART" != "$DEFAULT_CHART" ]]; then
-  info "Chart is not the Docker Hub one, so no version was resolved from it. Pass --version X.Y.Z to pin the image tag."
+  if [[ -n "$IMAGE_TAG" ]]; then
+    info "Chart is not the Docker Hub one, so no version was resolved from it. The image tag is ${IMAGE_TAG}, as given."
+  else
+    info "Chart is not the Docker Hub one, so no version was resolved from it. Pass --version X.Y.Z to pin the image tag."
+  fi
 elif [[ -z "$VERSION" ]] && [[ "${AGLEDGER_SKIP_VERIFY:-false}" != "true" ]]; then
   if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     # `|| true`: under `set -euo pipefail` a no-match `grep` would otherwise abort
@@ -1043,36 +1425,21 @@ esac
 # break the operator never made.
 #
 # Three places it can already be, all of which mean "do not generate":
-#   - the chart-managed release Secret, which the chart preserves by `lookup`;
+#   - the chart-managed Secret, which the chart preserves by `lookup`. It is a
+#     hook resource, so it outlives `helm uninstall` and a deleted release
+#     record: it is read whether or not helm knows the release;
 #   - a `secrets.existingSecret` the operator owns, where the chart writes no
 #     Secret at all, so a generated key would be printed and used by nothing;
 #   - `secrets.vaultSigningKey` in the release's own values.
+# Returns 0 when one holds a key, 1 when none does, and 2 when the cluster did
+# not answer, which is not evidence that there is none.
 release_holds_vault_key() {
-  [[ "$RELEASE_EXISTS" == true ]] || return 1
-  [[ -n "$(kubectl get secret --namespace "$NAMESPACE" \
+  local held
+  held="$(kubectl get secret --namespace "$NAMESPACE" \
         -l "app.kubernetes.io/instance=${RELEASE}" \
-        -o jsonpath='{.items[*].data.VAULT_SIGNING_KEY}' 2>/dev/null || true)" ]] && return 0
-  release_declares declares_secrets_key
-}
-
-# `secrets.existingSecret:` or `secrets.vaultSigningKey:` with a value, under the
-# top-level `secrets:` block. Same shape as the issuer matcher, and for the same
-# reason: `existingSecret` also appears under `postgres` and under `ingress.tls`.
-declares_secrets_key() {
-  awk '
-    /^[^[:space:]#]/ { top = $0; sub(/:.*/, "", top) }
-    top == "secrets" && /^[[:space:]]+(existingSecret|vaultSigningKey):[[:space:]]*[^[:space:]#]/ { found = 1 }
-    END { exit found ? 0 : 1 }
-  ' "$1" 2>/dev/null
-}
-
-# The release's own Secret holding VAULT_SIGNING_KEY, by the instance label the
-# chart puts on everything it makes. Empty for `secrets.existingSecret`, which
-# the operator owns and the chart does not label.
-vault_key_secret() {
-  kubectl get secret --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" \
-    -o jsonpath='{range .items[?(@.data.VAULT_SIGNING_KEY)]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
-    | head -1 || true
+        -o jsonpath='{.items[*].data.VAULT_SIGNING_KEY}' 2>/dev/null)" || return 2
+  [[ -z "${held// /}" ]] || return 0
+  release_declares declares_secrets_key || return 1
 }
 
 # Why the keygen pod has not started, when the reason is that its image cannot
@@ -1102,14 +1469,57 @@ vault_key_pin_of() {
   return 0
 }
 
-VAULT_KEY=""
+# A release that has pods or a database volume and no Secret lost it to a helm
+# killed between deleting that hook resource and creating it again. An upgrade
+# from there generates a new API_KEY_SECRET and a new bundled database password,
+# and every key issued and the database itself stop answering to them.
+if [[ "$RELEASE_EXISTS" == true ]] \
+   && ! operator_named secrets.existingSecret \
+   && ! values_files_declare declares_existing_secret \
+   && [[ "$RELEASE_ON_EXISTING_SECRET" != true ]]; then
+  FOUND_SECRET="$(chart_secret)" \
+    || fatal "The cluster did not answer whether release '${RELEASE}' still has its Secret, and upgrading without it would replace the secrets it held. Nothing was changed. Check: kubectl get secret --namespace ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}"
+  if [[ -z "$FOUND_SECRET" ]]; then
+    RELEASE_STATE="$(kubectl get deployment,pvc --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" -o name 2>/dev/null)" \
+      || fatal "Release '${RELEASE}' has no Secret, and the cluster did not answer whether it has pods or a database volume that depend on one. Nothing was changed. Check: kubectl get deployment,pvc --namespace ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}"
+    if [[ -n "$RELEASE_STATE" ]] \
+       || { ! release_declares declares_secrets_key && ! release_declares declares_kms_key; }; then
+      echo "" >&2
+      echo "  Release '${RELEASE}' exists and its Secret does not. A helm run that is killed while it" >&2
+      echo "  replaces that Secret leaves this. helm's record of revision ${PRIOR_REVISION:-<revision>} still holds what was in" >&2
+      echo "  it (the vault signing key, API_KEY_SECRET, a bundled database's password). Write it back:" >&2
+      echo "" >&2
+      print_restore_secret "${PRIOR_REVISION:-<revision>}"
+      echo "" >&2
+      echo "  If the Secret was deleted some other way, restore it from your backup instead." >&2
+      fatal "This run changed nothing: upgrading without that Secret would generate new secrets over the ones the database and every issued API key depend on. Run this installer again once it is back."
+    fi
+  fi
+fi
+
+HOLDS_KEY=0
+if operator_named secrets.vaultSigningKey || operator_named secrets.existingSecret \
+   || operator_named signing.kmsKeyArn; then
+  :
+else
+  release_holds_vault_key || HOLDS_KEY=$?
+fi
 # Display only, never passed to helm: --set-file would copy the key into the
 # release's stored values, which the chart's lookup exists to keep it out of.
 REUSED_VAULT_KEY=""
 if operator_named secrets.vaultSigningKey || operator_named secrets.existingSecret; then
   info "Using the vault signing key from your own --set; not generating one."
-elif release_holds_vault_key; then
-  info "The release already holds a vault signing key; reusing it rather than generating one."
+elif operator_named signing.kmsKeyArn || values_files_declare declares_kms_key \
+     || release_declares declares_kms_key; then
+  info "The Server signs with a KMS key (signing.kmsKeyArn); not generating a vault signing key."
+elif [[ "$HOLDS_KEY" -eq 2 ]]; then
+  fatal "The cluster did not answer whether namespace '${NAMESPACE}' already holds a vault signing key for '${RELEASE}', and a new one over it would orphan every entry it signed. Nothing was changed. Check: kubectl get secret --namespace ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}"
+elif [[ "$HOLDS_KEY" -eq 0 ]]; then
+  if [[ "$RELEASE_EXISTS" == true ]]; then
+    info "The release already holds a vault signing key; reusing it rather than generating one."
+  else
+    info "An earlier install of '${RELEASE}' left its Secret in namespace '${NAMESPACE}', and it holds a vault signing key; reusing it."
+  fi
   info "Generating one here would re-key the chain and orphan every entry already signed."
   # Read back so the summary prints it: a first run that stopped at the rollout
   # wait never reached the line that prints the key it generated.
@@ -1145,7 +1555,54 @@ elif release_holds_vault_key; then
       fatal "Refusing to activate FIPS against a key the provider cannot use."
     fi
   fi
+elif values_files_declare declares_secrets_key; then
+  # --set-file beats a values file, so a generated key would displace theirs.
+  info "Using the vault signing key your own values file names; not generating one."
 else
+  # A Secret of this release that holds API_KEY_SECRET and no vault signing key
+  # had the key taken out of it, or belongs to a KMS install this run did not
+  # name the key of: outside KMS custody the chart writes the two together.
+  # Either way the database belongs to a key that is not the one this branch
+  # would generate, and a Server given that one cannot sign.
+  KEYLESS_SECRET="$(chart_secret)" \
+    || fatal "The cluster did not answer whether namespace '${NAMESPACE}' holds a Secret of '${RELEASE}' that lost its vault signing key, and a new key over an install that had one would leave the Server unable to sign. Nothing was changed. Check: kubectl get secret --namespace ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}"
+  KEYLESS_SECRET="$(printf '%s\n' "$KEYLESS_SECRET" | head -1)"
+  if [[ -n "$KEYLESS_SECRET" ]]; then
+    echo "" >&2
+    echo "  Secret ${KEYLESS_SECRET} in namespace '${NAMESPACE}' belongs to '${RELEASE}' and holds no VAULT_SIGNING_KEY," >&2
+    echo "  and nothing given to this run names a key." >&2
+    echo "" >&2
+    echo "  If this install signs with a KMS key, its Secret never held one. Name the KMS key and run again:" >&2
+    echo "" >&2
+    echo "    --set signing.kmsKeyArn=<arn>" >&2
+    echo "" >&2
+    echo "  Otherwise the key was removed from the Secret after the chart wrote it. The database's key" >&2
+    echo "  registry and every entry on the chain belong to that key: a Server given a new one reports" >&2
+    echo "  its signing key unanchored and its pods never become ready. Put the key back first." >&2
+    echo "" >&2
+    if [[ "$RELEASE_EXISTS" == true ]]; then
+      echo "  helm's record of revision ${PRIOR_REVISION:-<revision>} holds the Secret as that revision wrote it, key included:" >&2
+      echo "" >&2
+      print_restore_secret "${PRIOR_REVISION:-<revision>}"
+      echo "" >&2
+      echo "  That writes every value of the Secret as the revision had it. If an upgrade has run since" >&2
+      echo "  the key was removed, name the last revision from before it" >&2
+      echo "  (helm history ${RELEASE} --namespace ${NAMESPACE}), or restore the key from your backup." >&2
+      echo "" >&2
+      echo "  To start with a new key instead, for a new, empty database only: helm uninstall ${RELEASE}" >&2
+      echo "  --namespace ${NAMESPACE}, delete the Secret (keep a copy), and run this installer again." >&2
+    else
+      echo "  From your backup, through a file so the key is in no command line:" >&2
+      echo "" >&2
+      echo "    umask 077 && printf '{\"stringData\":{\"VAULT_SIGNING_KEY\":\"%s\"}}' '<key>' > vault-key-patch.json" >&2
+      echo "    kubectl patch secret ${KEYLESS_SECRET} --namespace ${NAMESPACE} --type merge --patch-file vault-key-patch.json" >&2
+      echo "    rm vault-key-patch.json" >&2
+      echo "" >&2
+      echo "  To start with a new key instead, for a new, empty database only: delete the Secret (keep" >&2
+      echo "  a copy) and run this installer again." >&2
+    fi
+    fatal "This run changed nothing: generating a vault signing key over an install that had one would re-key the chain. Run this installer again once the key is back."
+  fi
   info "Generating ${SIGNING_ALGORITHM} vault signing key..."
   # The pod runs in the namespace the workload will run in, not whatever the
   # kubectl context points at: Pod Security Admission, quotas and image-pull
@@ -1157,7 +1614,7 @@ else
     # Re-read on failure rather than trusting the create's exit status: two runs
     # racing here means the second one loses to AlreadyExists, which is the one
     # failure that is not a failure.
-    kubectl create namespace "$NAMESPACE" >/dev/null 2>&1 \
+    { kubectl create namespace "$NAMESPACE" >/dev/null 2>&1 && NAMESPACE_CREATED=true; } \
       || kubectl get namespace "$NAMESPACE" >/dev/null 2>&1 \
       || fatal "Namespace '${NAMESPACE}' does not exist and could not be created. Create it (kubectl create namespace ${NAMESPACE}) or install into one that exists."
   fi
@@ -1184,6 +1641,7 @@ else
   # still be there to say why. It is deleted below once read, and first here,
   # so a pod an interrupted run left behind is not read as this run's answer.
   kubectl delete pod agledger-keygen --namespace "$NAMESPACE" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+  KEYGEN_POD=true
   kubectl run agledger-keygen --attach --restart=Never \
     --namespace "$NAMESPACE" \
     --image="$IMG_REF" \
@@ -1199,7 +1657,11 @@ else
     kubectl logs agledger-keygen --namespace "$NAMESPACE" >>"$KEYGEN_LOG" 2>/dev/null || true
   fi
   KEYGEN_PULL_FAILURE="$(keygen_pull_failure)"
-  kubectl delete pod agledger-keygen --namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  # The pod's log holds the key this install signs with, so one that is not
+  # deleted here is tried again, and named, when the run ends.
+  if kubectl delete pod agledger-keygen --namespace "$NAMESPACE" --ignore-not-found --wait=false >/dev/null 2>&1; then
+    KEYGEN_POD=false
+  fi
   VAULT_KEY=$(sed -n 's/^VAULT_SIGNING_KEY=\([^[:space:]][^[:space:]]*\).*/\1/p' "$KEYGEN_LOG" | head -1 || true)
   VAULT_KEY_PIN=$(sed -n 's/^Pin: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$KEYGEN_LOG" | head -1 || true)
 
@@ -1235,13 +1697,6 @@ fi
 # passes it, and the operator pins it in the values they keep. Any other first
 # install lets the chart generate it into its ConfigMap, and a release that
 # exists keeps what it has.
-declares_existing_secret() {
-  awk '
-    /^[^[:space:]#]/ { top = $0; sub(/:.*/, "", top) }
-    top == "secrets" && /^[[:space:]]+existingSecret:[[:space:]]*[^[:space:]#]/ { found = 1 }
-    END { exit found ? 0 : 1 }
-  ' "$1" 2>/dev/null
-}
 declares_instance_id() {
   grep -qE '^instanceId:[[:space:]]*[^[:space:]#"]' "$1" 2>/dev/null \
     || grep -qE '^instanceId:[[:space:]]*"[^"]' "$1" 2>/dev/null
@@ -1262,12 +1717,24 @@ generate_instance_id() {
   fi
 }
 INSTANCE_ID=""
+# The ConfigMap an earlier install left, which the chart reads its id back from.
+# It is a hook resource and outlives the release record, like the Secret above.
+held_instance_id() {
+  kubectl get configmap --namespace "$NAMESPACE" -l "app.kubernetes.io/instance=${RELEASE}" \
+    -o jsonpath='{.items[*].data.AGLEDGER_INSTANCE_ID}' 2>/dev/null
+}
 if [[ "$RELEASE_EXISTS" != true ]] \
    && ! operator_named instanceId && ! values_files_declare declares_instance_id \
    && { operator_named secrets.existingSecret || values_files_declare declares_existing_secret; }; then
-  INSTANCE_ID="$(generate_instance_id)" \
-    || fatal "secrets.existingSecret is set and this host has no way to generate a UUID for instanceId (no /proc/sys/kernel/random/uuid, uuidgen or openssl). Pass --set instanceId=<a new UUID> and pin it in your values."
-  info "Generated instanceId ${INSTANCE_ID} for this first install on secrets.existingSecret; pin it in your values (see the closing notes)."
+  HELD_INSTANCE_ID="$(held_instance_id)" \
+    || fatal "The cluster did not answer whether an earlier install of '${RELEASE}' left an instance id in namespace '${NAMESPACE}', and the Server refuses to boot under a second one. Nothing was changed. Check: kubectl get configmap --namespace ${NAMESPACE} -l app.kubernetes.io/instance=${RELEASE}"
+  if [[ -n "${HELD_INSTANCE_ID// /}" ]]; then
+    info "An earlier install of '${RELEASE}' left its ConfigMap in namespace '${NAMESPACE}'; keeping the instance id it holds."
+  else
+    INSTANCE_ID="$(generate_instance_id)" \
+      || fatal "secrets.existingSecret is set and this host has no way to generate a UUID for instanceId (no /proc/sys/kernel/random/uuid, uuidgen or openssl). Pass --set instanceId=<a new UUID> and pin it in your values."
+    info "Generated instanceId ${INSTANCE_ID} for this first install on secrets.existingSecret; pin it in your values (see the closing notes)."
+  fi
 fi
 
 if [[ -n "$VAULT_KEY" ]]; then
@@ -1844,11 +2311,6 @@ report_worker() {
   echo "  release in place." >&2
 }
 
-# The one state a re-run cannot clear, and it is printed on EVERY helm failure
-# rather than from report_preflight. helm refuses a release left mid-operation
-# before it runs a single hook, so there is no gate Job for that path to find
-# and the advice would never reach the operator who needs it most: an
-# interrupted first run is exactly the case a reconciling re-run exists for.
 # The bundled PostgreSQL claims its volume from the cluster's default
 # StorageClass unless postgres.bundled.storageClassName names one, and stock EKS
 # 1.30+ has no default. The claim then sits Pending, Postgres never schedules,
@@ -1965,16 +2427,6 @@ backup_claim_needs_default_class() {
     && ! backup_claim_exists
 }
 
-report_pending_state() {
-  echo "" >&2
-  echo "  If helm reported that another operation is in progress, an earlier run was" >&2
-  echo "  killed mid-flight and the release is stuck pending. Clear that, then re-run" >&2
-  echo "  this installer:" >&2
-  echo "    helm list --namespace $NAMESPACE                   # shows pending-install / pending-upgrade" >&2
-  echo "    helm rollback $RELEASE --namespace $NAMESPACE      # if it has a revision to go back to" >&2
-  echo "    helm uninstall $RELEASE --namespace $NAMESPACE     # if it does not" >&2
-}
-
 if [[ "$BUNDLED" == "true" ]] && [[ -z "$DB_URL" ]] && ! operator_named database.externalUrl \
   && ! operator_named postgres.bundled.storageClassName \
   && ! values_files_declare declares_storage_class \
@@ -2024,12 +2476,30 @@ WORKER_TEMPLATE_BEFORE="$(kubectl get deployment --namespace "$NAMESPACE" \
 # the chart cannot change in place from every other failed install.
 HELM_ERR="${SECRET_DIR}/helm.err"
 HELM_RC=0
-"${HELM_CMD[@]}" 2>"$HELM_ERR" || HELM_RC=$?
+#
+# Its stdout goes to a file too, and HUP is ignored in it: a helm that dies of a
+# dropped session or of a write to a pipe nobody reads leaves the release
+# pending, which no re-run gets past. INT and TERM reach it, and it records the
+# release as failed before it exits, which a re-run does get past.
+HELM_OUT="${SECRET_DIR}/helm.out"
+: > "$HELM_OUT"
+: > "$HELM_ERR"
+RUN_STAGE=helm
+HELM_OUTPUT_PENDING=true
+(trap '' HUP; exec "${HELM_CMD[@]}") >"$HELM_OUT" 2>"$HELM_ERR" || HELM_RC=$?
+[[ "$HELM_RC" -ne 0 ]] || RUN_STAGE=applied
+HELM_OUTPUT_PENDING=false
+cat "$HELM_OUT"
 cat "$HELM_ERR" >&2
 if [[ "$HELM_RC" -ne 0 ]]; then
   report_migrate
   report_preflight
-  report_pending_state
+  # A refusal by helm for a release another run left pending, or a helm that was
+  # killed itself.
+  if read_release_record && [[ "$RECORD_STATUS" == pending-* ]]; then
+    report_left_pending
+  fi
+  report_generated_key
   if grep -qi 'PersistentVolumeClaim' "$HELM_ERR" && grep -qi 'spec is immutable' "$HELM_ERR" && [[ -n "$(pending_claims)" ]]; then
     fatal "Install failed: a volume claim's spec cannot be changed once it exists, and this release's bundled PostgreSQL claim ($(pending_claims | tr '\n' ' ')) is still Pending, so a new storageClassName cannot reach it. A claim that never bound holds nothing: delete it, then run this installer again with the same arguments: kubectl delete pvc -n $NAMESPACE $(pending_claims | tr '\n' ' ')"
   fi
@@ -2050,22 +2520,6 @@ fi
 # defeat any construction anyway. Ask the cluster instead. Every chart resource
 # carries the standard instance + component labels, so this holds through a
 # rename of either.
-
-# The key generated above is in the release Secret now and nowhere on screen,
-# and the summary that prints it is not reached when the run stops short of it.
-report_unsaved_vault_key() {
-  if [[ -n "$VAULT_KEY" ]]; then
-    VAULT_KEY_SECRET="$(vault_key_secret)"
-    echo "  [!] The vault signing key this run generated is stored in Secret ${VAULT_KEY_SECRET:-<name from: kubectl get secret -n $NAMESPACE -l app.kubernetes.io/instance=$RELEASE>}." >&2
-    echo "      Save it before anything else: kubectl get secret ${VAULT_KEY_SECRET:-<name>} -n $NAMESPACE -o jsonpath='{.data.VAULT_SIGNING_KEY}' | base64 --decode" >&2
-    echo "      Running this installer again reuses that key and prints it." >&2
-    if [[ -n "${VAULT_KEY_PIN:-}" ]]; then
-      echo "      Its pin (not secret; give it to anyone who verifies this install offline): ${VAULT_KEY_PIN}" >&2
-    fi
-  elif [[ -n "${REUSED_VAULT_KEY:-}" && -n "${VAULT_KEY_PIN:-}" ]]; then
-    echo "  [!] The vault signing key pin of the key this release already holds (not secret; give it to anyone who verifies this install offline): ${VAULT_KEY_PIN}" >&2
-  fi
-}
 
 # The release's Deployment for one component, into FOUND_DEPLOY. Not a
 # `$(kubectl ... | head -1)`: under pipefail a kubectl error there ends the run
@@ -2091,8 +2545,9 @@ API_DEPLOY="$FOUND_DEPLOY"
 API_SVC="$(kubectl get service --namespace "$NAMESPACE" -l "$API_SELECTOR" -o name 2>/dev/null | head -1 || true)"
 
 # On bundled PostgreSQL the migrate Job is an ordinary resource, so helm returns
-# while it may still be running, and until it lands the new pods refuse to start
-# and restart with a growing backoff. Timing the rollout from here would report
+# while it may still be running. Nothing in the chart holds the api and worker
+# back for it: until PostgreSQL answers and the migration lands, the new pods
+# exit and restart with a growing backoff. Timing the rollout from here would report
 # a slow migration as a failed install. Wait for the Job this run created first,
 # and say which of the two is the holdup. On the external path the Job is a hook
 # that finished before helm returned, so this reads it once and moves on.
@@ -2123,10 +2578,10 @@ wait_for_migrate() {
     fi
     if [[ "$waited" -ge "$MIGRATE_WAIT_SECONDS" ]]; then
       report_unsaved_vault_key
-      fatal "The migration Job ${job#*/} is still running after ${MIGRATE_WAIT_SECONDS}s. The install is not failed: the API and worker start once it completes. Follow it with: kubectl logs -f ${job} -n ${NAMESPACE}"
+      fatal "The migration Job ${job#*/} is still running after ${MIGRATE_WAIT_SECONDS}s. The install is not failed: an API or worker pod that finds the database not ready exits, and Kubernetes restarts it until the migration has completed. Follow it with: kubectl logs -f ${job} -n ${NAMESPACE}"
     fi
     if [[ "$waited" -eq 0 ]]; then
-      info "Waiting for the migration Job ${job#*/}; the API and worker start once it completes."
+      info "Waiting for the migration Job ${job#*/}. An API or worker pod that starts before it completes can exit, and Kubernetes restarts it: restarts during this wait are expected."
     fi
     sleep 5
     waited=$((waited + 5))
@@ -2146,7 +2601,16 @@ ROLLOUT_TIMEOUT=120
 # the install succeeded. Surface the real exit so the customer sees the bad
 # install before they try to use it.
 
-if ! kubectl rollout status "$API_DEPLOY" --namespace "$NAMESPACE" --timeout="${ROLLOUT_TIMEOUT}s"; then
+# kubectl writes its progress to this run's own output, so a reader that has gone
+# ends it by SIGPIPE (141), which says nothing about the pods.
+wait_for_rollout() {
+  local rc=0
+  kubectl rollout status "$1" --namespace "$NAMESPACE" --timeout="${ROLLOUT_TIMEOUT}s" || rc=$?
+  [[ "$rc" -ne 141 ]] || handle_signal PIPE 141
+  return "$rc"
+}
+
+if ! wait_for_rollout "$API_DEPLOY"; then
   report_unsaved_vault_key
   # A claim still Pending is the cause whatever the API log says: nothing that
   # mounts it can start, and the API only reports the database it cannot reach.
@@ -2162,12 +2626,13 @@ fi
 # renders it; at worker.replicaCount 0 its rollout is complete at once.
 find_deployment worker
 WORKER_DEPLOY="$FOUND_DEPLOY"
-if ! kubectl rollout status "$WORKER_DEPLOY" --namespace "$NAMESPACE" --timeout="${ROLLOUT_TIMEOUT}s"; then
+if ! wait_for_rollout "$WORKER_DEPLOY"; then
   report_unsaved_vault_key
   report_worker "$WORKER_DEPLOY"
   fatal "The worker did not become ready within ${ROLLOUT_TIMEOUT}s, so the install is not complete. The report above says what is running and where to look."
 fi
 
+RUN_STAGE=finished
 echo ""
 echo "  Next steps:"
 echo "    1. Create platform API key:"

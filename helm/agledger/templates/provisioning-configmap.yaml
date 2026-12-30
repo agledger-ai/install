@@ -1,15 +1,16 @@
 {{- if (.Values.provisioning).enabled }}
 {{- /* Keep subdirs list in sync with _helpers.tpl provisioningVolumeMounts/provisioningVolumes */}}
-{{- $subdirs := list "orgs" "agents" "webhooks" "schemas" }}
+{{- /* values key -> subdirectory */}}
+{{- $subdirs := dict "orgs" "orgs" "agents" "agents" "webhooks" "webhooks" "schemas" "schemas" "gatePolicies" "gate-policies" }}
 {{- $hasContent := false }}
-{{- range $subdir := $subdirs }}
-  {{- if index $.Values.provisioning $subdir }}
+{{- range $field, $subdir := $subdirs }}
+  {{- if index $.Values.provisioning $field }}
     {{- $hasContent = true }}
   {{- end }}
 {{- end }}
 {{- /* trusted-issuers.yaml is rendered from a list of entries rather than
        filename-keyed content, so its key is the bare filename rather than the
-       `subdir--file` convention the four subdirectories use; the volume
+       `subdir--file` convention the other subdirectories use; the volume
        projects it into <configPath>/trusted-issuers/. Skipped when an
        existingConfigMaps.trustedIssuers supplies it. */}}
 {{- $inlineIssuers := list }}
@@ -34,8 +35,8 @@ data:
     trusted_issuers:
       {{- toYaml $inlineIssuers | nindent 6 }}
   {{- end }}
-  {{- range $subdir := $subdirs }}
-  {{- range $key, $value := index $.Values.provisioning $subdir }}
+  {{- range $field, $subdir := $subdirs }}
+  {{- range $key, $value := index $.Values.provisioning $field }}
   {{ printf "%s--%s" $subdir $key }}: |
     {{- $value | nindent 4 }}
   {{- end }}

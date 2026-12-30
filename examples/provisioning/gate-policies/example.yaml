@@ -1,0 +1,22 @@
+# Which requests an API gateway holds for an approval, one entry per org: the
+# body of PUT /v1/admin/gate/policy, which is refused while an entry here
+# declares the list. The gateway asks at /v1/gate/check (Envoy) or
+# /v1/gate/forward-auth (Traefik, Caddy, NGINX) before it forwards a request.
+# Until a gateway asks, this list holds nothing back.
+#
+# `type` is an active permit Type. permit-http-request-v1 is seeded into every
+# new org (an org older than the release that ships it has to register it); a Type declared under schemas/ with an `approval` block works too.
+#
+# Removing an entry leaves its routes in force. To hold no request, write
+# `routes: []`.
+gatePolicies:
+  - orgName: Default
+    routes:
+      - methods: [POST, DELETE]
+        path: { prefix: /v1/refunds }
+        type: permit-http-request-v1
+        boundHeaders: [content-type]
+        body: full
+        caller:
+          subjectHeader: x-authenticated-subject
+          issuerHeader: x-authenticated-issuer

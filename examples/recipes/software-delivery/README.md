@@ -217,7 +217,7 @@ across Servers), see the **Define Custom Types** guide. For the Notify subscript
 
 ## Air-gapped
 
-This recipe is files. Once you have this directory on the target host, `register.sh` talks
+This recipe is files. Once you have this directory and `../register-types.sh` on the target host, `register.sh` talks
 only to the `AGLEDGER_API_URL` you give it (your own Server) and makes no outbound calls to
 any registry, our website, Docker Hub, or npm. GitHub is a separate system you integrate;
 on a GitHub Enterprise Server install the same seam endpoints apply against your own host,

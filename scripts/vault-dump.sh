@@ -30,7 +30,7 @@ set -euo pipefail
 # verification" section of GET /llms-full.txt for the supported paths.
 # =============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"
@@ -65,7 +65,7 @@ detect_db_mode
 build_compose_cmd
 
 mkdir -p "$OUT_DIR"
-ABS_OUT="$(cd "$OUT_DIR" && pwd)"
+ABS_OUT="$(CDPATH='' cd -- "$OUT_DIR" && pwd)"
 
 log "Dumping vault to: ${ABS_OUT}"
 [[ -n "$ORG_ID" ]] && log "Scoped to org: ${ORG_ID}"

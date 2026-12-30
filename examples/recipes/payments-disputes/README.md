@@ -180,7 +180,7 @@ the **Webhooks** guide.
 
 ## Air-gapped
 
-This recipe is files. Once you have this directory on the target host, `register.sh` talks only to
+This recipe is files. Once you have this directory and `../register-types.sh` on the target host, `register.sh` talks only to
 the `AGLEDGER_API_URL` you give it (your own Server) and makes no outbound calls to any registry,
 our website, Docker Hub, or npm. The payment processor is a separate system you integrate; wire the
 filing-in and disposition-in webhooks and the terminal call to whichever processor your environment

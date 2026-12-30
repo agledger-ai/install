@@ -9,7 +9,7 @@
 # DEPLOY_DIR is the checkout root (the directory holding scripts/); REPO_ROOT is
 # its PARENT, which is where support bundles and vault dumps land. Backups are
 # NOT there: see backup_root below.
-DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEPLOY_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "${DEPLOY_DIR}/.." && pwd)"
 COMPOSE_DIR="${DEPLOY_DIR}/compose"
 
@@ -48,6 +48,69 @@ read_pre_upgrade_marker() {
     head -1 "$marker"
   fi
   return 0
+}
+
+# The record of the archive the last upgrade took before it changed anything:
+# `archive` (a file name in the backup directory), the `from` and `target`
+# versions, `state`, which is `in-progress` until that upgrade finishes and
+# `finished` after, and `migration`, which is `started` from the moment that
+# upgrade first ran its migration and `not-started` before. Beside the rollback marker and named for the project like
+# it: the marker says which version to go back to, this which archive does it.
+pre_upgrade_backup_record() {
+  printf '%s/.pre-upgrade-backup-%s' "$(backup_root)" "$(compose_project_name)"
+}
+
+# The value of field $1 (archive, from, target, state, migration) of that record, or nothing.
+pre_upgrade_backup_field() {
+  local record
+  record="$(pre_upgrade_backup_record)"
+  [[ -f "$record" ]] || return 0
+  sed -n "s/^$1=//p" "$record" | head -1
+}
+
+# Usage: write_pre_upgrade_backup_record ARCHIVE FROM TARGET STATE [MIGRATION]
+# In one rename, so a reader finds the old record or the new one.
+write_pre_upgrade_backup_record() {
+  local record
+  record="$(pre_upgrade_backup_record)"
+  if printf 'archive=%s\nfrom=%s\ntarget=%s\nstate=%s\nmigration=%s\n' "$1" "$2" "$3" "$4" "${5:-not-started}" > "${record}.tmp" \
+     && mv -f "${record}.tmp" "$record"; then
+    return 0
+  fi
+  rm -f "${record}.tmp"
+  return 1
+}
+
+# The path of the recorded archive when it was taken for an upgrade from $1 to
+# $2 that started its migration and has not finished, and the file is still
+# there, or nothing. An attempt that stopped before its migration left the
+# previous version serving and taking writes, so its archive is not the last
+# state of that version.
+unfinished_upgrade_backup() {
+  local archive
+  [[ "$(pre_upgrade_backup_field state)" == in-progress ]] || return 0
+  [[ "$(pre_upgrade_backup_field migration)" == started ]] || return 0
+  [[ "$(pre_upgrade_backup_field from)" == "$1" && "$(pre_upgrade_backup_field target)" == "$2" ]] || return 0
+  archive="$(pre_upgrade_backup_field archive)"
+  [[ -n "$archive" && -s "$(backup_root)/${archive}" ]] || return 0
+  printf '%s/%s' "$(backup_root)" "$archive"
+}
+
+# Mark the record finished, whatever upgrade it names. Nothing to do when there
+# is none. Returns 1 when the write failed.
+finish_pre_upgrade_backup() {
+  [[ "$(pre_upgrade_backup_field state)" == in-progress ]] || return 0
+  write_pre_upgrade_backup_record "$(pre_upgrade_backup_field archive)" "$(pre_upgrade_backup_field from)" \
+    "$(pre_upgrade_backup_field target)" finished "$(pre_upgrade_backup_field migration)"
+}
+
+# Record that the upgrade from $1 to $2 is about to run its migration, when the
+# record is that upgrade's. Returns 1 when the write failed.
+mark_pre_upgrade_migration_started() {
+  [[ "$(pre_upgrade_backup_field state)" == in-progress ]] || return 0
+  [[ "$(pre_upgrade_backup_field from)" == "$1" && "$(pre_upgrade_backup_field target)" == "$2" ]] || return 0
+  [[ "$(pre_upgrade_backup_field migration)" != started ]] || return 0
+  write_pre_upgrade_backup_record "$(pre_upgrade_backup_field archive)" "$1" "$2" in-progress started
 }
 
 # --- Constants ---
@@ -104,6 +167,59 @@ upsert_env_var() {
     fi
     echo "${key}=${value}" >> "$file"
   fi
+}
+
+# The copy write_env_release is building, which holds every secret of the
+# install. Each script's EXIT trap calls discard_env_release_tmp.
+ENV_RELEASE_TMP=""
+
+discard_env_release_tmp() {
+  [[ -z "$ENV_RELEASE_TMP" ]] || rm -f "$ENV_RELEASE_TMP"
+  ENV_RELEASE_TMP=""
+}
+
+# Set AGLEDGER_VERSION and AGLEDGER_IMAGE_PIN in an env file in one rename, so
+# the file names the old release or the new one and never a version beside
+# another version's pin. An empty PIN removes the pin's lines.
+# Usage: write_env_release VERSION PIN FILE
+#
+# The copy sits beside FILE because a rename is only atomic within one
+# filesystem, and takes FILE's mode and owner. Its name is fixed, so what a
+# killed run left is replaced by the next one. The lines matched are the ones
+# upsert_env_var matches, and the values go to awk through the environment
+# because `-v` interprets backslashes. Returns 1, with FILE as it was, when the
+# copy could not be made or does not read back.
+write_env_release() {
+  local version="$1" pin="$2" file="$3"
+  ENV_RELEASE_TMP="${file}.release.tmp"
+  rm -f "$ENV_RELEASE_TMP"
+  if ( umask 077 && : > "$ENV_RELEASE_TMP" ) \
+     && cp -p "$file" "$ENV_RELEASE_TMP" \
+     && RELEASE_VERSION="$version" RELEASE_PIN="$pin" awk '
+          function assign(line, key, value) {
+            match(line, /^[ \t]*(export[ \t]+)?/)
+            return substr(line, 1, RLENGTH) key "=" value
+          }
+          /^[ \t]*(export[ \t]+)?AGLEDGER_VERSION[ \t]*=/ {
+            print assign($0, "AGLEDGER_VERSION", ENVIRON["RELEASE_VERSION"]); version_seen = 1; next
+          }
+          /^[ \t]*(export[ \t]+)?AGLEDGER_IMAGE_PIN[ \t]*=/ {
+            if (ENVIRON["RELEASE_PIN"] != "") print assign($0, "AGLEDGER_IMAGE_PIN", ENVIRON["RELEASE_PIN"])
+            pin_seen = 1; next
+          }
+          { print }
+          END {
+            if (!version_seen) print "AGLEDGER_VERSION=" ENVIRON["RELEASE_VERSION"]
+            if (!pin_seen && ENVIRON["RELEASE_PIN"] != "") print "AGLEDGER_IMAGE_PIN=" ENVIRON["RELEASE_PIN"]
+          }' "$file" > "$ENV_RELEASE_TMP" \
+     && [[ "$(get_env_value AGLEDGER_VERSION "$ENV_RELEASE_TMP")" == "$version" ]] \
+     && [[ "$(get_env_value AGLEDGER_IMAGE_PIN "$ENV_RELEASE_TMP")" == "$pin" ]] \
+     && mv -f "$ENV_RELEASE_TMP" "$file"; then
+    ENV_RELEASE_TMP=""
+    return 0
+  fi
+  discard_env_release_tmp
+  return 1
 }
 
 # Compose project name for this checkout. Compose derives it from the directory
@@ -1344,7 +1460,7 @@ ca_host_path() {
   cand="$path"
   [[ -f "$cand" && -r "$cand" ]] || { [[ "$path" != /* ]] && cand="${COMPOSE_DIR}/${path}"; }
   if [[ -f "$cand" && -r "$cand" ]]; then
-    printf '%s/%s' "$(cd "$(dirname "$cand")" && pwd)" "$(basename "$cand")"
+    printf '%s/%s' "$(CDPATH='' cd -- "$(dirname -- "$cand")" && pwd)" "$(basename "$cand")"
     return 0
   fi
   return 1
@@ -1408,8 +1524,9 @@ revocation_read_failure_hint() {
     echo "name a path the image carries."
   fi
   if grep -qE 'password authentication failed|no pg_hba.conf entry|role "[^"]*" does not exist' "$log" 2>/dev/null; then
-    echo "The database refused the role in DATABASE_URL. The read connects as that role (as the owner on"
-    echo "the bundled database); check its password and that it may log in."
+    echo "The database refused the role the read connects as: the one in DATABASE_URL_MIGRATE when that is"
+    echo "set, else the one in DATABASE_URL (the owner on the bundled database). Check its password and that"
+    echo "it may log in."
   fi
 }
 
@@ -2267,6 +2384,117 @@ api_service_serving() {
     >/dev/null 2>&1
 }
 
+# One `<container id>|<state>` line per container of service $1 on this host,
+# stopped ones included, and nothing when there is none. Returns 1 when Docker
+# did not answer.
+#
+# Requires: docker on PATH.
+service_container_states() {
+  local rows
+  rows="$(docker ps -a \
+    --filter "label=com.docker.compose.project=$(compose_project_name)" \
+    --filter "label=com.docker.compose.service=$1" \
+    --filter "label=com.docker.compose.oneoff=False" \
+    --format '{{.ID}}|{{.State}}' 2>/dev/null)" || return 1
+  [[ -z "$rows" ]] || printf '%s\n' "$rows"
+}
+
+# What keeps a stack whose API answers from being the one env file $1
+# describes, as one clause, or nothing when it is that stack: every running
+# agledger-api container holds the image the file resolves to, and every
+# agledger-worker container on this host is running, on the image the file
+# resolves to for the worker (the API's, unless an override gives the worker
+# its own). A host with no worker container is not held to the second. No
+# answer from Docker is a clause too, except on the worker's image, where a
+# reference this host cannot resolve is not grounds to call the stack short.
+#
+# Image ids are compared, not references: a tag can be repointed, and one image
+# can be named by a tag, a digest or its own id. A digest reference names its
+# bytes, so the container carrying the same one is enough when the local store
+# no longer resolves it. compose lists the images of the service's dependencies
+# along with its own, so the container has to hold one of those listed.
+#
+# Requires: build_compose_cmd has run, so COMPOSE is set.
+stack_shortfall() {
+  local file="$1" refs ref id rows row cid state image created_from api_seen=false resolved=false matched
+  if ! refs="$(AGLEDGER_VERSION="$(get_env_value AGLEDGER_VERSION "$file")" \
+               AGLEDGER_IMAGE_PIN="$(get_env_value AGLEDGER_IMAGE_PIN "$file")" \
+               "${COMPOSE[@]}" config --images agledger-api 2>/dev/null)" || [[ -z "$refs" ]]; then
+    echo "Docker Compose did not say which image .env names for the API"
+    return 0
+  fi
+  if ! rows="$(service_container_states agledger-api)"; then
+    echo "Docker did not say which image the API runs"
+    return 0
+  fi
+  while IFS= read -r row; do
+    cid="${row%%|*}" state="${row#*|}"
+    [[ -n "$cid" && "$state" == running ]] || continue
+    api_seen=true matched=false
+    image="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
+    created_from="$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || true)"
+    if [[ -z "$image" ]]; then
+      echo "Docker did not say which image the API runs"
+      return 0
+    fi
+    while IFS= read -r ref; do
+      [[ -n "$ref" ]] || continue
+      id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)"
+      [[ -z "$id" ]] || resolved=true
+      if [[ "$id" == "$image" || ( "$ref" == *@sha256:* && "$ref" == "$created_from" ) ]]; then
+        matched=true
+        break
+      fi
+    done <<< "$refs"
+    if [[ "$matched" != true && "$resolved" != true ]]; then
+      echo "the image .env names for the API is not in this host's image store, so the API cannot be shown to run it"
+      return 0
+    elif [[ "$matched" != true ]]; then
+      echo "the API is running ${created_from:-${image}}, which is not the image .env names"
+      return 0
+    fi
+  done <<< "$rows"
+  if [[ "$api_seen" != true ]]; then
+    echo "Docker lists no running agledger-api container"
+    return 0
+  fi
+  if ! rows="$(service_container_states agledger-worker)"; then
+    echo "Docker did not say whether the worker is running"
+    return 0
+  fi
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    if [[ "${row#*|}" != running ]]; then
+      echo "the API is serving and the worker is not running (Docker reports its container ${row#*|})"
+      return 0
+    fi
+  done <<< "$rows"
+  refs="$(AGLEDGER_VERSION="$(get_env_value AGLEDGER_VERSION "$file")" \
+          AGLEDGER_IMAGE_PIN="$(get_env_value AGLEDGER_IMAGE_PIN "$file")" \
+          "${COMPOSE[@]}" config --images agledger-worker 2>/dev/null)" || refs=""
+  while IFS= read -r row; do
+    [[ -n "$row" && -n "$refs" ]] || continue
+    image="$(docker inspect --format '{{.Image}}' "${row%%|*}" 2>/dev/null || true)"
+    created_from="$(docker inspect --format '{{.Config.Image}}' "${row%%|*}" 2>/dev/null || true)"
+    [[ -n "$image" ]] || continue
+    matched=false resolved=false
+    while IFS= read -r ref; do
+      [[ -n "$ref" ]] || continue
+      id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)"
+      [[ -z "$id" ]] || resolved=true
+      if [[ "$id" == "$image" || ( "$ref" == *@sha256:* && "$ref" == "$created_from" ) ]]; then
+        matched=true
+        break
+      fi
+    done <<< "$refs"
+    if [[ "$matched" != true && "$resolved" == true ]]; then
+      echo "the worker is running ${created_from:-${image}}, which is not the image .env names for it"
+      return 0
+    fi
+  done <<< "$rows"
+  return 0
+}
+
 # How many log lines a failed start prints, per failing service.
 COMPOSE_FAIL_LOG_LINES=40
 
@@ -2427,6 +2655,98 @@ container_restart_count() {
 # without printing anything.
 all_compose_services_up() {
   [[ -z "$(failed_compose_services "$@")" ]]
+}
+
+# Run "$@" for at most $1 seconds, for a signal or EXIT handler. Returns its
+# status, or 124 when it was given up on.
+#
+# In a process group of its own (`set -m`), so a second Ctrl-C at the terminal
+# reaches neither it nor the docker client it runs: the docker CLI installs its
+# own signal handling, which an ignored signal in this shell does not prevent.
+# stdin is /dev/null because a background group that reads the terminal stops.
+run_bounded() {
+  local limit="$1" pid deadline status=0
+  shift
+  set -m
+  "$@" </dev/null &
+  pid=$!
+  set +m
+  deadline=$(( SECONDS + limit ))
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      # KILL, because a handler that ignores TERM passes that on to what it runs.
+      kill -KILL -- "-${pid}" 2>/dev/null || true
+      return 124
+    fi
+    sleep 0.1
+  done
+  wait "$pid" 2>/dev/null || status=$?
+  return "$status"
+}
+
+# True when Docker answers that every container named in $@ is running.
+containers_running() {
+  local cid
+  for cid in "$@"; do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$cid" 2>/dev/null || true)" == true ]] || return 1
+  done
+}
+
+# The ids of the containers behind the services named in $@ that are running,
+# one per line. Returns 1 when Docker listed no container for one of the
+# services, or could not say whether one it listed is running.
+#
+# Requires: docker on PATH.
+running_service_containers() {
+  local svc cid cids="" state
+  for svc in "$@"; do
+    state="$(compose_service_container_ids "$svc")"
+    [[ -n "$state" ]] || return 1
+    cids="${cids} ${state}"
+  done
+  for cid in $cids; do
+    state="$(docker inspect --format '{{.State.Running}}' "$cid" 2>/dev/null || true)"
+    case "$state" in
+      true) printf '%s\n' "$cid" ;;
+      false) ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# Prints `running` when Docker lists a running container of any service in $@,
+# `stopped` when it lists none of them. Returns 1 when Docker did not answer.
+# One the daemon is still stopping reads as running.
+#
+# Requires: docker on PATH.
+services_standing() {
+  local svc project listed
+  project="$(compose_project_name)"
+  for svc in "$@"; do
+    listed="$(docker ps \
+      --filter "label=com.docker.compose.project=${project}" \
+      --filter "label=com.docker.compose.service=${svc}" \
+      --filter "label=com.docker.compose.oneoff=False" \
+      --format '{{.ID}}' 2>/dev/null)" || return 1
+    [[ -z "$listed" ]] || { printf 'running\n'; return 0; }
+  done
+  printf 'stopped\n'
+}
+
+# Long enough for the 60s stop_grace_period of the api and worker, and a start.
+RESTART_AFTER_STOP_SECONDS=150
+
+# Bring the containers in $@ back after a `compose stop` whose outcome is not
+# known. True only when Docker answers that they are running afterwards.
+#
+# `docker restart` and not `docker start`: the daemon carries on with a stop
+# after its client is interrupted, for up to the grace period, and the container
+# reads as running until it ends. A start in that window does nothing and the
+# container then exits. A restart waits for the stop that is under way, so the
+# container it leaves is one no earlier request is still going to stop.
+restart_after_stop() {
+  run_bounded "$RESTART_AFTER_STOP_SECONDS" docker restart "$@" >/dev/null 2>&1 || return 1
+  run_bounded 10 containers_running "$@" >/dev/null 2>&1
 }
 
 # Report the services from $@ that are not up, then print the last

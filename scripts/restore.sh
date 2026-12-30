@@ -54,7 +54,7 @@ set -euo pipefail
 # that run them as the chart's post-restore Job.
 # =============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"
@@ -90,8 +90,26 @@ die() { log "ERROR: $1"; exit 1; }
 # or on a cluster, whose post-restore input directory holds them), whether the
 # closing notes have named it, and whether this run has started dropping.
 REVOCATIONS_SAVED=""
+# This run took up revocations an earlier run on the same archive saved.
+REVOCATIONS_ADOPTED=false
 REVOCATION_NOTES_PRINTED=false
 DATABASE_DROPPED=false
+# The drop was sent and has not answered; an interrupt then counts it as dropped.
+DROP_IN_FLIGHT=false
+# The API and worker were told to stop. Whether they did is read from Docker.
+SERVICES_STOPPED=false
+# The API and worker containers that were running when this run told them to stop.
+SERVICES_RUNNING_IDS=()
+# A signal ended this run.
+INTERRUPTED=false
+# How far a run past the drop got: the archive's data is loaded; every step
+# before the start is done and the stack is being started; nothing but the
+# closing notes is left.
+DATA_LOADED=false
+STACK_STARTING=false
+RESTORE_COMPLETE=false
+# Set by an exit that has already said where the install stands and what to run.
+EXIT_ALREADY_EXPLAINED=false
 
 # Where the saved revocations are and how to replay them. $1 is the marker id
 # the replay runs under: this run's, when the operator finishes this run by
@@ -99,9 +117,10 @@ DATABASE_DROPPED=false
 revocations_saved_note() {
   local marker="$1"
   log "  They are saved at ${REVOCATIONS_SAVED}, the only copy once the database they were read out of"
-  log "  is dropped. A re-run of this script does not read them again: it reads revocations out of the"
-  log "  database it replaces, which after the drop does not hold them. Once a restore of this archive"
-  log "  has completed and the schema is current, replay them:"
+  log "  is dropped. A re-run of this script on this archive replays them when it finds the database"
+  log "  empty and that file has its .archive file beside it; over a database that holds data it names"
+  log "  the file and this command instead. To replay them by hand, once a restore of this archive has"
+  log "  completed and the schema is current:"
   log "    ${COMPOSE[*]} run --rm --no-deps -T -e NODE_OPTIONS= --entrypoint /nodejs/bin/node agledger-api \\"
   log "      dist/scripts/post-restore.js --marker-id ${marker} --replay-revocations - < ${REVOCATIONS_SAVED}"
   if [[ "${marker}" == "<marker id>" ]]; then
@@ -110,7 +129,9 @@ revocations_saved_note() {
     log "  That is this run's marker id. If a re-run of this script completes the restore instead, use the"
     log "  one the re-run reports on its 'Restore marker <id> recorded' line."
   fi
-  log "  A marker already written is left as it is, so the replay adds no second one."
+  log "  A marker already written is left as it is, so the replay adds no second one. Once it has replayed"
+  log "  them, remove that file and the .archive file beside it, or a later restore of this archive"
+  log "  applies them again."
 }
 
 # A refusal before this run has stopped or dropped anything. $1 is what to do
@@ -459,8 +480,9 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
 
   # --- Is the restore connection's database the one the Server serves from? ---
   #
-  # The backup's revocations are read through DATABASE_URL, the Server serves
-  # from it, and the DROP is issued on the restore connection, so every URL this
+  # The Server serves from DATABASE_URL, the revocations to carry across are read
+  # through DATABASE_URL_MIGRATE when it is set and DATABASE_URL otherwise, and
+  # the DROP is issued on the restore connection, so every URL this
   # install sets has to reach one database. Hosts and names cannot show that: a
   # pooler in DATABASE_URL has its own host, port and database alias, and a URL
   # left pointing at the server the database moved off names the same
@@ -539,8 +561,9 @@ SELECT current_database();"
       log "${url_var} reaches database \"${!db_var}\", identity ${!token_var} (system identifier:OID)."
       log "${RESTORE_URL_VAR} reaches database \"${!RESTORE_DB_VAR}\", identity ${!RESTORE_TOKEN_VAR}."
       log "  They are two databases. The restore would DROP the one ${RESTORE_URL_VAR} reaches, while the Server"
-      log "  goes on using the one ${url_var} reaches and the revocations to carry across are read through"
-      log "  DATABASE_URL. A URL left pointing at the server the database moved off is the usual cause."
+      log "  goes on using the one ${url_var} reaches. The revocations to carry across have to be read out of"
+      log "  the database that is dropped. A URL left pointing at the server the database moved off is the"
+      log "  usual cause."
       rm -rf "${IDENTITY_ERR_DIR}"
       refuse_untouched "Point ${url_var} and ${RESTORE_URL_VAR} at the same database and re-run."
     done
@@ -632,18 +655,90 @@ fi
 # --- Extract tarball ---
 
 RESTORE_TMP="$(mktemp -d)"
+# Whether the API and worker are up, as Docker lists them now. For the EXIT trap
+# of a run that told them to stop.
+services_standing_note() {
+  local standing=""
+  if run_bounded 10 services_standing agledger-api agledger-worker >"${RESTORE_TMP}/standing" 2>/dev/null; then
+    standing="$(cat "${RESTORE_TMP}/standing")"
+  fi
+  case "${standing}" in
+    stopped)
+      log "  The API and worker are stopped." ;;
+    running)
+      log "  The API and worker were told to stop, and Docker lists at least one of them RUNNING. It is either"
+      log "  still stopping or was not stopped: '(cd ${COMPOSE_DIR} && docker compose ps -a)' shows which." ;;
+    *)
+      log "  The API and worker were told to stop, and Docker did not answer whether they are running:"
+      log "  '(cd ${COMPOSE_DIR} && docker compose ps -a)' shows it." ;;
+  esac
+}
 # A run that stops with revocations saved and the closing notes not printed
 # (pg_restore failing, a DROP or CREATE refused, a dropdb under set -e) still
 # names the saved file and the replay, since the database they came from may
 # already be gone.
 on_restore_exit() {
   local rc=$?
+  # A signal in here would restart the handler, or end it before it has said
+  # where things stand.
+  trap '' INT TERM HUP PIPE
+  set +e
+  discard_env_release_tmp
+  # A run that ends between stopping the services and finishing says where the
+  # stack and the database stand.
+  if [[ ${rc} -ne 0 && "${RESTORE_COMPLETE:-false}" == true ]]; then
+    log "The restore had finished; only its closing notes were cut short."
+  elif [[ ${rc} -ne 0 && "${SERVICES_STOPPED:-false}" == true && "${EXIT_ALREADY_EXPLAINED:-false}" != true ]]; then
+    log ""
+    if [[ "${STACK_STARTING:-false}" == true ]]; then
+      log "The data is restored and migrated. This run ended while it was starting the stack, so the API and"
+      log "  worker may or may not be up. Start what is not, with no need to restore again:"
+      log "  (cd ${COMPOSE_DIR} && docker compose up -d --wait)"
+      log ""
+      post_restore_notes
+    elif [[ "${DATABASE_DROPPED:-false}" == true && "${DATA_LOADED:-false}" == true ]]; then
+      log "THE RESTORE DID NOT FINISH. The archive's data is loaded, and the steps after it (the migration, the"
+      log "  restore marker) did not all run."
+      services_standing_note
+      log "  Do not start the stack on this database. Run the restore again:"
+      log "  ./scripts/restore.sh ${TARBALL}"
+    elif [[ "${DATABASE_DROPPED:-false}" == true ]]; then
+      log "THE RESTORE DID NOT FINISH. The database was dropped and may be empty or part-loaded."
+      services_standing_note
+      log "  Do not start the stack on this database. Run the restore again:"
+      log "  ./scripts/restore.sh ${TARBALL}"
+    elif [[ "${INTERRUPTED:-false}" == true && -n "${SERVICES_RUNNING_IDS[*]:-}" ]]; then
+      log "The restore stopped before it dropped the database. The API and worker had been told to stop, so this"
+      log "  run is starting them again. That first waits for the stop to finish: up to ${RESTART_AFTER_STOP_SECONDS} seconds in all."
+      if restart_after_stop "${SERVICES_RUNNING_IDS[@]}"; then
+        log "Started the API and worker containers that were running before this run, and Docker reports them"
+        log "  running. '(cd ${COMPOSE_DIR} && docker compose ps)' shows them (healthy) once their healthchecks pass."
+        log "  To restore, run it again:"
+      else
+        log "Could not confirm that the API and worker are running. Treat them as DOWN until"
+        log "  '(cd ${COMPOSE_DIR} && docker compose ps)' shows them up. Start them with:"
+        log "  docker restart ${SERVICES_RUNNING_IDS[*]}"
+        log "  or run the restore again:"
+      fi
+      log "  ./scripts/restore.sh ${TARBALL}"
+    else
+      log "The restore did not finish; the database was not dropped."
+      services_standing_note
+      log "  Run the restore again, or start the stack as it was, once no container is still stopping:"
+      log "  (cd ${COMPOSE_DIR} && docker compose up -d)"
+      log "  ./scripts/restore.sh ${TARBALL}"
+    fi
+  fi
   if [[ ${rc} -ne 0 && -n "${REVOCATIONS_SAVED:-}" && "${REVOCATION_NOTES_PRINTED:-false}" != true ]]; then
     log ""
     if [[ "${DATABASE_DROPPED:-false}" == true ]]; then
       log "THIS RUN READ ${REVOCATIONS_EXPORTED} REVOCATION(S) MADE AFTER THE BACKUP AND STOPPED AFTER DROPPING THE DATABASE"
       log "  THEY WERE READ OUT OF. Until they are re-applied, a key disabled since the backup authenticates again."
       revocations_saved_note "<marker id>"
+    elif [[ "${REVOCATIONS_ADOPTED:-false}" == true ]]; then
+      log "This run stopped before dropping the database. Some of the ${REVOCATIONS_EXPORTED} revocation(s) it holds came from an"
+      log "  earlier run's saved copy and are in no database now: a re-run on this archive takes them from"
+      log "  ${REVOCATIONS_SAVED}, so leave that file and the .archive file beside it where they are."
     else
       log "This run stopped before dropping the database, which still holds the revocations made after the"
       log "  backup, so a re-run reads them again. The copy this run saved at ${REVOCATIONS_SAVED} is then not needed."
@@ -658,6 +753,28 @@ on_restore_exit() {
   fi
 }
 trap on_restore_exit EXIT
+
+# INT, TERM and HUP (a dropped SSH session) all end the run through `exit`, so
+# the EXIT trap prints where the install stands. Without a trap a Ctrl-C that
+# lands in `docker compose stop` only ends that command, and the run would go
+# on to the drop. PIPE is ignored from here on: the terminal or the reader of a
+# piped run may be gone, and a failed write must not end the script before the
+# EXIT trap has run.
+handle_signal() {
+  trap '' INT TERM HUP PIPE
+  # A write to a terminal or pipe that is gone fails; the EXIT trap still has to run to its end.
+  set +e
+  # A drop that was sent may still complete on the server. DROP_IN_FLIGHT is
+  # true from the moment it is sent, so it is the answer either way.
+  DATABASE_DROPPED="${DROP_IN_FLIGHT}"
+  INTERRUPTED=true
+  log ""
+  log "Restore interrupted ($1)."
+  exit "$2"
+}
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal HUP 129' HUP
 
 log "Extracting backup to ${RESTORE_TMP}..."
 # backup.sh writes a gzip-compressed tar. Anything else is refused here, before
@@ -872,8 +989,8 @@ fi
 #
 # Asked here, above the stop, for the same reason the dump is read here: every
 # way this can refuse leaves the operator with a Server that never went down.
-# Below this line the API and Worker are stopped, and "nothing was changed" is
-# false from there on.
+# Below this line the API and Worker are told to stop, and "nothing was changed"
+# is false from there on.
 #
 # The SQL arrives on stdin, not through -c: psql performs :var interpolation
 # only on input it reads, so with -c the `:"db"` reaches the server verbatim and
@@ -1008,6 +1125,14 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
     log ""
     log "pg_restore would not stop on it. It reports the refusal, restores every row anyway and"
     log "exits 1, so the rows come back and the trigger does not."
+    if [[ -z "${DATABASE_URL_MIGRATE:-}" ]]; then
+      log ""
+      log "No DATABASE_URL_MIGRATE was given, so the restore runs as the role in DATABASE_URL. Where that"
+      log "is the Server's runtime role, do not grant it anything: pass the owner role's URL as"
+      log "DATABASE_URL_MIGRATE beside it, and the restore and the migration run as the owner while the"
+      log "runtime role stays unprivileged (README, \"Restoring\")."
+      refuse_untouched "Pass DATABASE_URL_MIGRATE for the owner role, or grant the privilege, and re-run."
+    fi
     refuse_untouched "Grant the privilege and re-run."
     ;;
   *)
@@ -1054,7 +1179,21 @@ fi
 # Deployments are scaled to 0 by the Kubernetes runbook before this runs.
 if [[ "${CLUSTER_RESTORE}" != true ]]; then
   log "Stopping application services..."
-  "${COMPOSE[@]}" stop agledger-api agledger-worker 2>/dev/null || true
+  # Read before the stop: the EXIT trap starts these again when a signal ends
+  # the run before the drop, and no other.
+  if SERVICES_RUNNING_OUT="$(running_service_containers agledger-api agledger-worker)"; then
+    while IFS= read -r cid; do
+      [[ -z "${cid}" ]] || SERVICES_RUNNING_IDS+=("${cid}")
+    done <<< "${SERVICES_RUNNING_OUT}"
+  fi
+  SERVICES_STOPPED=true
+  # Exits 0 on a host with no container to stop, so a failure here is Docker or
+  # compose refusing, and the worker may be writing to the database.
+  "${COMPOSE[@]}" stop agledger-api agledger-worker \
+    || die "Could not stop the API and worker (compose's message is above), and a restore must not drop the database under a worker that may be writing to it. Nothing was dropped. Stop them by hand and re-run: (cd ${COMPOSE_DIR} && docker compose stop agledger-api agledger-worker)"
+  if [[ "$(services_standing agledger-api agledger-worker || true)" == running ]]; then
+    die "Compose reported the API and worker stopped, and Docker still lists one of them running. A restore must not drop the database under it. Nothing was dropped. Stop it by hand and re-run: (cd ${COMPOSE_DIR} && docker compose stop agledger-api agledger-worker)"
+  fi
   "${COMPOSE[@]}" rm -f agledger-migrate 2>/dev/null || true
 fi
 
@@ -1172,19 +1311,31 @@ if [[ "${REVOCATION_OUTCOME}" == unavailable ]]; then
   # fail them at pre-execution with ERR_MISSING_OPTION, before any code runs.
   # NODE_EXTRA_CA_CERTS, which is how a CA bundle reaches this image, is untouched.
   #
-  # On the bundled path it reads as the owner, not as agledger_app. The runtime
+  # It reads as the owner wherever this install names one, not as agledger_app:
+  # the bundled database's owner, and on an external one the role in
+  # DATABASE_URL_MIGRATE, falling back to DATABASE_URL. The runtime
   # role's login is put in place by the migration run that follows the restore,
   # so against the database about to be replaced it may not work yet: a
-  # pre-split install left the role NOLOGIN, and reconcile_env_file may have just
-  # minted its password, and a failed read stops the run. The URL reaches compose
+  # pre-split install left the role NOLOGIN, reconcile_env_file may have just
+  # minted its password, and on an external database that a stopped restore
+  # recreated the role holds no grants yet. A failed read stops the run, a
+  # refused privilege included. The URL reaches compose
   # through its environment, which is where the service's DATABASE_URL default
-  # is interpolated from, so it is never an argument.
-  REVOCATION_READ_URL="${DATABASE_URL:-}"
+  # is interpolated from, so it is never an argument. DATABASE_URL_FILE is
+  # cleared because the script prefers it, and `.env` may set it.
+  #
+  # A read through DATABASE_URL_MIGRATE runs in the migrate service, which is
+  # the one container an install has to make that URL work in: a CA its
+  # sslrootcert names may be mounted there alone.
+  REVOCATION_READ_URL="${DATABASE_URL_MIGRATE:-${DATABASE_URL:-}}"
+  REVOCATION_READ_SERVICE=agledger-api
+  [[ -z "${DATABASE_URL_MIGRATE:-}" ]] || REVOCATION_READ_SERVICE=agledger-migrate
   if [[ "${USES_BUNDLED_PG}" == "true" ]]; then
+    REVOCATION_READ_SERVICE=agledger-api
     REVOCATION_READ_URL="postgresql://${POSTGRES_USER:-agledger}:$(get_env_value POSTGRES_PASSWORD "${COMPOSE_DIR}/.env")@postgres:5432/${POSTGRES_DB:-agledger}"
   fi
-  if DATABASE_URL="${REVOCATION_READ_URL}" "${COMPOSE[@]}" run --rm --no-deps -T -e NODE_OPTIONS= ${CONTAINER_CA_ARGS[@]+"${CONTAINER_CA_ARGS[@]}"} \
-       --entrypoint /nodejs/bin/node agledger-api \
+  if DATABASE_URL="${REVOCATION_READ_URL}" "${COMPOSE[@]}" run --rm --no-deps -T -e NODE_OPTIONS= -e DATABASE_URL_FILE= ${CONTAINER_CA_ARGS[@]+"${CONTAINER_CA_ARGS[@]}"} \
+       --entrypoint /nodejs/bin/node "${REVOCATION_READ_SERVICE}" \
        dist/scripts/post-restore.js --export-revocations "${SINCE_ARGS[@]}" 2>&1 \
      | tee "${RESTORE_TMP}/revocations-export.log" \
      | sed -n 's/^REVOCATION //p' > "${REVOCATIONS_FILE}"; then
@@ -1246,10 +1397,49 @@ if [[ "${REVOCATION_OUTCOME}" == unavailable ]]; then
       if [[ "${CLUSTER_RESTORE}" == true ]]; then
         refuse_untouched "Fix the cause and re-run."
       fi
-      die "Nothing was dropped. The API and Worker are stopped; '${COMPOSE[*]} up -d' starts them again."
+      die "Nothing was dropped."
     fi
   fi
 fi
+# --- Revocations an earlier run on this archive read and never applied ---
+#
+# A run that stops after its drop leaves what it read beside the archives, with
+# the identity of the archive it was restoring in the .archive file next to it.
+# The database this run replaces is the one that run left, which holds none of
+# them, so they are taken from the file. A run that could read the database
+# takes both: the replay applies a revocation once however often it is named.
+# A run that found another database, or could not read the one it found, takes
+# none: its closing notes say that nothing was read out of that database, and
+# name the file with the command that replays it.
+#
+# The identity carries the Compose project, since installs can share a backup
+# directory and one project's name can begin with another's.
+ADOPTED_REVOCATIONS=()
+BACKUP_IDENTITY=""
+if [[ ${#BACKUP_IDENTITY_ARGS[@]} -gt 0 ]]; then
+  BACKUP_IDENTITY="${THIS_PROJECT} ${BACKUP_IDENTITY_ARGS[*]}"
+fi
+if [[ "${CLUSTER_RESTORE}" != true && -n "${BACKUP_IDENTITY}" ]] \
+   && [[ "${REVOCATION_OUTCOME}" == exported || "${REVOCATION_OUTCOME}" == no_previous ]]; then
+  for earlier_saved in "$(backup_root)/revocations-${THIS_PROJECT}-"*.ndjson; do
+    [[ -s "${earlier_saved}" ]] || continue
+    [[ "$(cat "${earlier_saved%.ndjson}.archive" 2>/dev/null || true)" == "${BACKUP_IDENTITY}" ]] || continue
+    cat "${earlier_saved}" >> "${REVOCATIONS_FILE}" \
+      || die "Could not read ${earlier_saved}, the revocations an earlier run on this archive saved. Nothing was dropped."
+    ADOPTED_REVOCATIONS+=("${earlier_saved}")
+  done
+  if [[ ${#ADOPTED_REVOCATIONS[@]} -gt 0 ]]; then
+    awk 'NF && !seen[$0]++' "${REVOCATIONS_FILE}" > "${REVOCATIONS_FILE}.merged"
+    mv "${REVOCATIONS_FILE}.merged" "${REVOCATIONS_FILE}"
+    REVOCATIONS_EXPORTED="$(grep -c . "${REVOCATIONS_FILE}" || true)"
+    REVOCATION_OUTCOME=exported
+    REVOCATIONS_ADOPTED=true
+    log "An earlier restore of this archive on this install read revocations made after the backup and"
+    log "  stopped before applying them (${ADOPTED_REVOCATIONS[*]})."
+    log "  This run replays them: ${REVOCATIONS_EXPORTED} revocation(s) in all."
+  fi
+fi
+
 if [[ "${REVOCATION_OUTCOME}" == other_database || "${REVOCATION_OUTCOME}" == unproven ]]; then
   log "NOTE: no revocations were read. ${REVOCATION_SOURCE_NOTE}"
   log "      A credential revoked after the backup comes back live; the closing notes say what to compare instead."
@@ -1260,18 +1450,34 @@ fi
 # The export above is in this run's temp directory, which the EXIT trap
 # removes, and the database it came from is about to be dropped. A run that
 # stops anywhere below (pg_restore, the DROP or CREATE, the migration) would
-# take the only copy with it, and a re-run cannot read them again, so they are
-# written beside the archives now, before anything is dropped. A cluster
-# restore keeps them in its post-restore input directory instead.
+# take the only copy with it, and a re-run cannot read them out of the database
+# again, so they are written beside the archives now, before anything is
+# dropped, with the archive's identity in the .archive file next to them: that
+# is what lets a re-run on this archive take them up. A cluster restore keeps
+# them in its post-restore input directory instead.
 if [[ "${CLUSTER_RESTORE}" != true && "${REVOCATION_OUTCOME}" == exported && -s "${REVOCATIONS_FILE}" ]]; then
   REVOCATIONS_SAVED="$(backup_root)/revocations-${THIS_PROJECT}-${RESTORE_MARKER_SUFFIX}.ndjson"
   if ! mkdir -p "$(backup_root)" \
      || ! ( umask 077 && cp "${REVOCATIONS_FILE}" "${REVOCATIONS_SAVED}" ) \
      || ! chmod 600 "${REVOCATIONS_SAVED}"; then
     REVOCATIONS_SAVED=""
-    die "Could not save the revocations this run read to $(backup_root), and the database they came from is the only other copy. Nothing was dropped; the API and Worker are stopped, and '${COMPOSE[*]} up -d' starts them again."
+    die "Could not save the revocations this run read to $(backup_root), and the database they came from is the only other copy. Nothing was dropped."
   fi
   log "  Saved them to ${REVOCATIONS_SAVED}; the post-restore step replays them and then removes the file."
+  if [[ -z "${BACKUP_IDENTITY}" ]]; then
+    :
+  elif ( umask 077 && printf '%s\n' "${BACKUP_IDENTITY}" > "${REVOCATIONS_SAVED%.ndjson}.archive" ); then
+    # This run's copy holds everything the earlier ones did, and a re-run finds it.
+    for earlier_saved in ${ADOPTED_REVOCATIONS[@]+"${ADOPTED_REVOCATIONS[@]}"}; do
+      rm -f "${earlier_saved}" "${earlier_saved%.ndjson}.archive"
+    done
+  else
+    rm -f "${REVOCATIONS_SAVED%.ndjson}.archive"
+    log "WARN: could not write ${REVOCATIONS_SAVED%.ndjson}.archive, so a re-run will not take that file up by itself."
+    if [[ "${REVOCATIONS_ADOPTED}" == true ]]; then
+      log "      The earlier run's copy is left where it was, and a re-run takes that one up."
+    fi
+  fi
 fi
 
 # --- The cluster's post-restore input ---
@@ -1374,6 +1580,9 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
   # a DROP that fails leaves the CREATE to fail too, and the operator needs to
   # see which one it was. The name goes through psql's :"var" interpolation so
   # it is quoted as an identifier rather than pasted into the statement.
+  # Set once the drop has answered, or on an interrupt while it is in flight:
+  # a drop that was sent may still complete on the server.
+  DROP_IN_FLIGHT=true
   psql -qX -v ON_ERROR_STOP=1 -d postgres -v db="${TARGET_DB}" <<<'DROP DATABASE IF EXISTS :"db";' \
     || die "Failed to drop \"${TARGET_DB}\" on ${PGHOST}. The role must own the database (or be superuser), and no other session may be connected to it."
   DATABASE_DROPPED=true
@@ -1404,6 +1613,7 @@ else
     WHERE datname = '${POSTGRES_DB}' AND pid <> pg_backend_pid();
   " >/dev/null 2>&1 || true
 
+  DROP_IN_FLIGHT=true
   "${COMPOSE[@]}" exec -T postgres dropdb -U "${POSTGRES_USER}" --if-exists "${POSTGRES_DB}"
   DATABASE_DROPPED=true
   "${COMPOSE[@]}" exec -T postgres createdb -U "${POSTGRES_USER}" "${POSTGRES_DB}"
@@ -1411,6 +1621,7 @@ else
   pg_restore_from_dump "${COMPOSE[@]}" exec -T postgres pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --no-owner
 fi
 
+DATA_LOADED=true
 log "PostgreSQL restore complete."
 
 # --- Did the audit-chain event trigger come back? ---
@@ -1770,8 +1981,8 @@ post_restore_notes() {
     exported|failed)
       # The export was saved beside the archives before the drop (or the run
       # stopped there), so the file named here outlives this run's temp
-      # directory. A re-run of this script reads revocations out of the
-      # RESTORED database, which does not hold them, so it is the only copy.
+      # directory. The restored database does not hold them, so it is the only
+      # copy, and it is where a re-run on this archive takes them from.
       REVOCATION_NOTES_PRINTED=true
       if [[ -n "${REVOCATIONS_SAVED:-}" && -s "${REVOCATIONS_SAVED}" ]]; then
         log "REVOCATIONS MADE AFTER THE BACKUP WERE READ (${REVOCATIONS_EXPORTED:-0}) BUT NOT RE-APPLIED: the post-restore"
@@ -1810,13 +2021,17 @@ post_restore_notes() {
           ;;
       esac
       [[ -n "${REVOCATION_SOURCE_NOTE:-}" ]] && log "  ${REVOCATION_SOURCE_NOTE}"
-      # A re-run after a run that stopped past its drop lands here, since the
-      # database it replaced is the one that run left. That run saved what it
-      # read beside the archives, and this is the run to replay it under.
+      # A saved file this run did not take up: one with no .archive beside it
+      # says nothing of which archive its run was restoring, and one whose
+      # .archive names this archive was left by a run this one could not
+      # follow (the read failed, or this archive records no identity to match).
+      # One that names another archive is not this restore's.
       if [[ "${CLUSTER_RESTORE:-false}" != true ]]; then
-        local earlier
+        local earlier earlier_archive
         for earlier in "$(backup_root)/revocations-${THIS_PROJECT}-"*.ndjson; do
           [[ -s "${earlier}" ]] || continue
+          earlier_archive="$(cat "${earlier%.ndjson}.archive" 2>/dev/null || true)"
+          [[ -z "${earlier_archive}" || "${earlier_archive}" == "${BACKUP_IDENTITY:-}" ]] || continue
           log "  An earlier restore run on this install saved the revocations it read before its drop at"
           log "  ${earlier}. If that run was restoring this archive and stopped after dropping the database,"
           log "  replay them now:"
@@ -1961,7 +2176,7 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
     log "diagnosis: a privilege failure names the role and the exact grant to run."
     log ""
     log "Your data is restored and intact. This is about access to it, not about the rows."
-    log "The API and Worker are still stopped, so nothing is serving a half-configured database."
+    log "This run has started neither the API nor the Worker on the restored database."
     if [[ "${VERSION_PLAN}" == pin ]]; then
       # The version move happens below this gate, so it has not happened. An
       # operator who brings the stack up by hand here lands on the release they
@@ -2002,6 +2217,7 @@ if [[ "${USES_BUNDLED_PG}" == "false" ]]; then
       log ""
     fi
     post_restore_notes
+    EXIT_ALREADY_EXPLAINED=true
     die "Restore stopped at the runtime-role check: the data is restored, the migration did not run, and the Server was not started."
   fi
 fi
@@ -2013,15 +2229,11 @@ fi
 # the install that is actually there. The gate runs the image the install is
 # still on, which is the one whose preflight this script knows how to ask.
 if [[ "${VERSION_PLAN}" == pin ]]; then
-  upsert_env_var AGLEDGER_VERSION "${BACKUP_VERSION}" "${COMPOSE_DIR}/.env"
-  if [[ -n "${BACKUP_IMAGE_PIN}" ]]; then
-    upsert_env_var AGLEDGER_IMAGE_PIN "${BACKUP_IMAGE_PIN}" "${COMPOSE_DIR}/.env"
-  else
-    # A pin left over from the release being rolled back names the wrong bytes
-    # and beats AGLEDGER_VERSION in every compose file, so the version write
-    # alone would change nothing.
-    delete_env_var AGLEDGER_IMAGE_PIN "${COMPOSE_DIR}/.env"
-  fi
+  # A pin left over from the release being rolled back names the wrong bytes
+  # and beats AGLEDGER_VERSION in every compose file, so a backup that records
+  # no pin removes it.
+  write_env_release "${BACKUP_VERSION}" "${BACKUP_IMAGE_PIN}" "${COMPOSE_DIR}/.env" \
+    || die "The data is restored, and compose/.env could not be rewritten to name ${BACKUP_VERSION}. It is unchanged, so do not start the stack: free the disk or fix the permissions on ${COMPOSE_DIR} and run the restore again."
   # And in this process, because compose reads the environment before the file:
   # `load_env` exports any `export KEY=value` line it finds in .env, so on an
   # install written that way the stale value would beat everything just written
@@ -2140,7 +2352,7 @@ post_restore_steps() {
       REVOCATION_SUMMARY="$(sed -n 's/^Revocations replayed onto the restored database: \(.*\)\.$/\1/p' "${out}" | tail -1)"
       # Applied, so the copy saved before the drop has done its job.
       if [[ -n "${REVOCATIONS_SAVED:-}" ]]; then
-        rm -f "${REVOCATIONS_SAVED}"
+        rm -f "${REVOCATIONS_SAVED}" "${REVOCATIONS_SAVED%.ndjson}.archive"
         REVOCATIONS_SAVED=""
       fi
     else
@@ -2266,10 +2478,17 @@ if [[ "${MIGRATE_OUTCOME}" != ok ]]; then
   fi
   log ""
   post_restore_notes
+  EXIT_ALREADY_EXPLAINED=true
   die "Restore did not finish: the database is restored but not migrated, and the Server was not started."
 fi
 
 # --- Restart all services ---
+
+# From here the restored database takes writes, so an upgrade run after this one
+# needs a backup of its own rather than the one a stopped upgrade took.
+if [[ "${CLUSTER_RESTORE}" != true ]]; then
+  finish_pre_upgrade_backup || log "WARN: could not mark $(pre_upgrade_backup_record) finished. Delete it before the next upgrade.sh run."
+fi
 
 if [[ "${NO_START}" == true ]]; then
   if [[ "${CLUSTER_RESTORE}" == true ]]; then
@@ -2294,6 +2513,7 @@ else
   # check, the anchor evidence, the acknowledgement) is in the closing notes,
   # so a stack that does not come up healthy is reported with them rather
   # than ending the run on compose's one line.
+  STACK_STARTING=true
   if ! "${COMPOSE[@]}" up -d --wait; then
     echo ""
     log "========================================="
@@ -2307,6 +2527,7 @@ else
       "${COMPOSE[@]}" ps -a || true
       log ""
       post_restore_notes
+      EXIT_ALREADY_EXPLAINED=true
       die "Restore finished, and a service other than the api and worker is not healthy: see compose's error above."
     fi
     log ""
@@ -2323,10 +2544,12 @@ else
     log "    below is signed under it once it does."
     log ""
     post_restore_notes
+    EXIT_ALREADY_EXPLAINED=true
     die "Restore finished, and the api or worker is not healthy: see the reasons above."
   fi
 fi
 
+[[ "${CLUSTER_RESTORE}" == true ]] || RESTORE_COMPLETE=true
 echo ""
 log "========================================="
 if [[ "${CLUSTER_RESTORE}" == true ]]; then

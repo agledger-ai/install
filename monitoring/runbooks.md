@@ -439,7 +439,8 @@ from the running install, and the Server serves without it; `GET /v1/admin/syste
 the load errors in `degradedReasons`. `stage="load"` is a file that did
 not parse (commonly a `${VAR}` reference with no default) or an entry that failed validation, and
 while it is non-zero prune is suppressed. `stage="reconcile"` is a parsed resource that failed to
-apply.
+apply. `stage="gate_checks"` counts orgs whose every gate check answers 503 `gate-unavailable`: the
+gate policy their entry declares was never applied and they have no other.
 
 Check what failed:
 
@@ -447,7 +448,9 @@ Check what failed:
 curl -sS -H "Authorization: Bearer $AGLEDGER_KEY" "$AGLEDGER_URL/v1/admin/provisioning/status"
 ```
 
-Do: fix the files, then `POST /v1/admin/provisioning/reload`. The reload runs on the one API replica
+Do: fix the files, then `POST /v1/admin/provisioning/reload`. For `gate_checks`, each org is named in
+that status with the cause; `PUT /v1/admin/gate/policy` puts a list in force at once, and removing
+the entry and reloading allows every request again. The reload runs on the one API replica
 that takes the request, and each replica reports its own last run, so send `SIGHUP` to the others or
 restart them to clear their readings.
 

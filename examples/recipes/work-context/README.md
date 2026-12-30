@@ -167,7 +167,8 @@ Org, so on most installs there is nothing to register: `GET /v1/schemas/work-con
 answers 200. Every Server that seeds it holds the same bytes, so peers match it
 by `manifestDigest` without an import.
 
-`./register.sh` covers an Org that does not have it (created by a release that
+`./register.sh` runs `../register-types.sh`, so a copy of this folder on another host
+needs that file in the directory above it. It covers an Org that does not have the type (created by a release that
 did not seed it, an install with `AGLEDGER_SEED_EXAMPLE_SCHEMAS=false`, or one
 that deleted it). It registers `types/01-work-context.json` via
 `POST /v1/schemas` under the `local` publisher, with an admin key that carries

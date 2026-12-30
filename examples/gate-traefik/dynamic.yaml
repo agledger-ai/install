@@ -1,0 +1,84 @@
+# Traefik asks AGLedger's gate check before it forwards a request.
+http:
+  routers:
+    api:
+      entryPoints: [public]
+      # Only a request that names a host. forwardAuth describes one without
+      # (HTTP/1.0, or an empty Host header) by an empty X-Forwarded-Host, and the
+      # `gate` entry point fills in its own, a host the client never asked for.
+      rule: HostRegexp(`.+`)
+      # In this order: who is asking, then whether they may. A middleware that
+      # rewrites the path (stripPrefix, replacePath) goes ahead of both, so that
+      # the gate is asked about the path the API gets.
+      middlewares: [no-upgrade, identity, gate]
+      service: api
+    gate:
+      entryPoints: [gate]
+      rule: Path(`/v1/gate/forward-auth`)
+      middlewares: [gate-key]
+      service: agledger
+
+  middlewares:
+    # The check covers one request. Once the API answers 101 to an upgrade
+    # (`websocket`, `TLS/1.0`), Traefik relays bytes both ways and asks about
+    # none of them. An empty value removes the header, and without it Traefik
+    # forwards an ordinary request.
+    no-upgrade:
+      headers:
+        customRequestHeaders:
+          Upgrade: ""
+
+    # DEMO IDENTITY. Every caller is the same made-up user. Replace this with a
+    # middleware that authenticates; README.md says how. Whatever sets these
+    # headers must overwrite what the client sent.
+    identity:
+      headers:
+        customRequestHeaders:
+          X-Authenticated-Subject: "user:demo@example.com"
+          X-Authenticated-Issuer: "https://demo-idp.example.com"
+
+    gate:
+      forwardAuth:
+        address: http://127.0.0.1:10001/v1/gate/forward-auth
+        # Drop every X-Forwarded-* header the client sent and write them from
+        # the request itself. The gate believes these headers.
+        trustForwardHeader: false
+        # The approval covers the body, so the gate has to see it. Traefik
+        # answers a larger body than this with 401 and does not ask.
+        forwardBody: true
+        maxBodySize: 1048576
+        maxResponseBodySize: 65536
+        # Sent on the check beside X-Forwarded-*. Name every header the gate
+        # policy uses, in `boundHeaders` and in `caller`. The client's own
+        # credential is not here, and stays between it and the API.
+        authRequestHeaders:
+          - Content-Type
+          - X-Authenticated-Subject
+          - X-Authenticated-Issuer
+        # Set by the gate on a request it allowed under a permit, and removed
+        # from any other.
+        authResponseHeaders:
+          - AGLedger-Permit-Id
+
+    gate-key:
+      headers:
+        customRequestHeaders:
+          Authorization: 'Bearer {{ env "GATE_KEY" }}'
+
+  services:
+    api:
+      loadBalancer:
+        serversTransport: one-delivery
+        servers:
+          - url: http://api:8080
+    agledger:
+      loadBalancer:
+        servers:
+          - url: 'http://{{ env "AGLEDGER_HOST" }}:{{ env "AGLEDGER_PORT" }}'
+
+  serversTransports:
+    # No retry middleware, and no connection used twice: an approval covers one
+    # delivery, and Traefik sends some requests again when a reused connection
+    # drops.
+    one-delivery:
+      maxIdleConnsPerHost: -1

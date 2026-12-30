@@ -1,0 +1,62 @@
+# Caddy asks AGLedger's gate check before it forwards a request.
+{
+	servers {
+		# Below the Server's own limit on a request head, so that a longer one is
+		# refused here, as the client's.
+		max_header_size 32KB
+	}
+}
+
+:10000 {
+	# Inside `route` these run in the order they are written.
+	route {
+		# A client can name any header in `Connection`, and Caddy then leaves that
+		# header out of what it sends on, the ones set below included: the API
+		# would get a request with no caller and no permit id.
+		# Only `close`, `keep-alive`, `te`, `upgrade` and `http2-settings` are let
+		# through, none of which is a header the gateway sets. The last two are
+		# what a client that offers HTTP/2 over plain HTTP sends on every request
+		# (`curl --http2`, Java's HttpClient). The expression reads every
+		# Connection header the request carries, joined by commas.
+		@names_a_header not expression `{http.request.header.Connection}.matches("(?i)^(\\s*(close|keep-alive|te|upgrade|http2-settings)?\\s*,?)*$")`
+		respond @names_a_header 400
+
+		# The check covers one request. Once the API answers 101 to an upgrade
+		# (`h2c`, `websocket`), Caddy relays bytes both ways and asks about none of
+		# them, so every later request on that connection reaches the API with
+		# whatever identity and permit id the client writes. So no upgrade is sent
+		# on: without `Upgrade` the request is an ordinary one, checked and
+		# forwarded as HTTP/1.1, and the API has nothing to answer 101 to. This
+		# holds whether or not `Connection` lists the header.
+		request_header -Upgrade
+		request_header -HTTP2-Settings
+		@connects method CONNECT
+		respond @connects 400
+
+		# DEMO IDENTITY. Replace with a directive that authenticates, and set both
+		# headers from what it verified.
+		request_header X-Authenticated-Subject "user:demo@example.com"
+		request_header X-Authenticated-Issuer "https://demo-idp.example.com"
+
+		forward_auth {$AGLEDGER_HOST:agledger-api}:{$AGLEDGER_PORT:3000} {
+			uri /v1/gate/forward-auth
+			# The gateway's own key, on the check alone.
+			header_up Authorization "Bearer {env.GATE_KEY}"
+			# From the request itself: Caddy keeps a client's X-Forwarded-Host when
+			# the request comes from an address in `trusted_proxies`.
+			header_up X-Forwarded-Host {hostport}
+			header_up -Cookie
+			# Set by the gate on a request it allowed under a permit, and removed
+			# from any other.
+			copy_headers AGLedger-Permit-Id
+		}
+
+		reverse_proxy api:8080 {
+			# One delivery per approval: Caddy sends some requests again when a
+			# reused connection drops.
+			transport http {
+				keepalive off
+			}
+		}
+	}
+}

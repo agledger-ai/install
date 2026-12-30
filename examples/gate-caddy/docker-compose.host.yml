@@ -1,0 +1,13 @@
+# For an AGLedger Server that runs on this host rather than in Compose, such as a
+# dev Server. It has to listen on more than 127.0.0.1.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.host.yml up -d
+services:
+  caddy:
+    environment:
+      AGLEDGER_HOST: ${AGLEDGER_HOST:-host.docker.internal}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+networks:
+  agledger: !override {}

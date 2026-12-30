@@ -35,7 +35,7 @@ unset _rerun_var
 
 # --- Shared Helpers ---
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"
 
@@ -49,11 +49,85 @@ MIGRATE_LOG=""
 # command, this says the installation failed and names a different one.
 EXIT_ALREADY_EXPLAINED=false
 
+# A signal ended this run, and whether it had reached the step that writes .env
+# (every container this script starts comes after that).
+INTERRUPTED=false
+INSTALL_WRITING=false
+# Every step is done and passed, and only the closing summary is left.
+INSTALL_FINISHED=false
+
+# The key-mint container while one may exist. Its configuration carries the
+# whole of .env, readable with `docker inspect` for as long as it does.
+MINT_CONTAINER=""
+
+list_install_containers() {
+  docker ps -a --filter "label=com.docker.compose.project=$(compose_project_name)" \
+    --format '{{.Label "com.docker.compose.service"}}: {{.Status}}' 2>/dev/null
+}
+
+# Where an interrupted run leaves the install, read off .env and Docker rather
+# than off how far the script got.
+interrupted_standing() {
+  local name held="" rows_file rows="" listed=false
+  if [[ "$INSTALL_WRITING" != true ]]; then
+    error "This run had not changed ${COMPOSE_DIR}/.env and had not started a container."
+  else
+    if [[ -f "$ENV_FILE" ]]; then
+      for name in POSTGRES_PASSWORD AGLEDGER_APP_ROLE_PASSWORD API_KEY_SECRET METRICS_AUTH_TOKEN VAULT_SIGNING_KEY PLATFORM_API_KEY; do
+        [[ -z "$(get_env_value "$name" "$ENV_FILE")" ]] || held="${held:+${held}, }${name}"
+      done
+      if [[ -n "$held" ]]; then
+        error "${ENV_FILE} holds secrets: ${held}."
+        error "Keep that file. A re-run uses the ones it holds and generates only what is missing."
+      else
+        error "${ENV_FILE} exists and holds none of the secrets this installer generates."
+      fi
+    else
+      error "${ENV_FILE} does not exist."
+    fi
+    if rows_file="$(mktemp 2>/dev/null)"; then
+      if run_bounded 10 list_install_containers >"$rows_file"; then listed=true; fi
+      rows="$(cat "$rows_file")"
+      rm -f "$rows_file"
+    fi
+    if [[ "$listed" != true ]]; then
+      error "Docker did not answer which containers of this install exist. Some may be running."
+    elif [[ -z "$rows" ]]; then
+      error "Docker lists no container of this install."
+    else
+      error "Containers of this install, as Docker lists them now:"
+      while IFS= read -r name; do error "  ${name}"; done <<< "$rows"
+      error "One that was being created, started or stopped when the run ended can still change state."
+    fi
+    error "Check: cd ${COMPOSE_DIR} && docker compose ps -a"
+  fi
+  if [[ "$INSTALL_FINISHED" == true ]]; then
+    error "The install had finished; only its closing summary was cut short. The platform API key is"
+    error "PLATFORM_API_KEY in ${ENV_FILE}."
+    return 0
+  fi
+  error "To finish the install, run it again with the same environment:"
+  error "  ${COMPOSE_PROJECT_NAME:+COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME} }${RERUN_ENV}./scripts/install.sh$(rerun_flags)"
+}
+
 cleanup() {
   # Capture first: anything run before this read would overwrite $?.
   local status=$?
+  # A signal in here would restart the handler, or end it before it has said
+  # where things stand.
+  trap '' INT TERM HUP PIPE
+  set +e
   [[ -n "$MIGRATE_LOG" ]] && rm -f "$MIGRATE_LOG"
-  if [[ $status -ne 0 ]] && [[ "$EXIT_ALREADY_EXPLAINED" != true ]]; then
+  # The copy of .env handed to the key mint holds every secret of the install.
+  [[ -n "${INIT_ENV_TMP:-}" ]] && rm -f "$INIT_ENV_TMP"
+  discard_env_release_tmp
+  # `--rm` removes it only once it has run, not one created and never started.
+  if [[ -n "$MINT_CONTAINER" ]]; then
+    run_bounded 20 docker rm -f "$MINT_CONTAINER" >/dev/null 2>&1 || true
+  fi
+  if [[ "$INTERRUPTED" == true ]]; then
+    interrupted_standing
+  elif [[ $status -ne 0 ]] && [[ "$EXIT_ALREADY_EXPLAINED" != true ]]; then
     echo ""
     error "Installation failed. Check the output above for details."
     error "You can re-run this script after fixing the issue."
@@ -61,12 +135,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-handle_sigint() {
+# INT, TERM and HUP (a dropped SSH session) all end the run through `exit`, so
+# the EXIT trap runs with a non-zero status. PIPE is ignored from here on: the
+# terminal or the reader of a piped run may be gone, and a failed write must
+# not end the script before the EXIT trap has removed its temporary files.
+handle_signal() {
+  trap '' INT TERM HUP PIPE
+  # A write to a terminal or pipe that is gone fails; the EXIT trap still has to run to its end.
+  set +e
   echo ""
-  warn "Installation interrupted by user."
-  exit 130
+  warn "Installation interrupted ($1)."
+  INTERRUPTED=true
+  exit "$2"
 }
-trap handle_sigint INT
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal HUP 129' HUP
 
 # --- Argument Parsing ---
 
@@ -718,6 +802,7 @@ fi
 step "Configuring environment"
 
 ENV_FILE="${COMPOSE_DIR}/.env"
+INSTALL_WRITING=true
 FRESH_ENV=false
 # Whether .env already carries a signing key. Drives both the algorithm
 # reconciliation (which has nothing to compare without one) and the per-key
@@ -1388,73 +1473,93 @@ case "$CURRENT_EXTERNAL_URL" in
     ;;
 esac
 
-# Track the installed version in .env so upgrade.sh can read it later.
-EXISTING_VERSION=$(grep -E '^AGLEDGER_VERSION=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '[:space:]' || true)
-if [[ "$EXISTING_VERSION" != "$AGLEDGER_VERSION" ]]; then
-  upsert_env_var AGLEDGER_VERSION "${AGLEDGER_VERSION}" "$ENV_FILE"
-  if [[ -z "$EXISTING_VERSION" ]]; then
-    RECONCILE_CHANGES+=("added AGLEDGER_VERSION=${AGLEDGER_VERSION}")
-  else
-    RECONCILE_CHANGES+=("updated AGLEDGER_VERSION: ${EXISTING_VERSION} → ${AGLEDGER_VERSION}")
-  fi
-fi
-
-# Persist the registry alongside the pin. The pin is a digest ref and cannot
-# stand in for it: upgrade.sh sources this file, and with no AGLEDGER_IMAGE in
-# it falls back to `agledger/agledger`, so a private-registry install skipped
-# the registry login on upgrade and pulled the next version from Docker Hub,
-# failing outright where Docker Hub is unreachable, and where the same tags
-# exist on both, quietly moving the install off the registry the operator
-# chose.
-EXISTING_IMAGE=$(get_env_value AGLEDGER_IMAGE "$ENV_FILE")
-case "$(image_line_action "$AGLEDGER_IMAGE" "$EXISTING_IMAGE")" in
-  set)
-    upsert_env_var AGLEDGER_IMAGE "${AGLEDGER_IMAGE}" "$ENV_FILE"
-    RECONCILE_CHANGES+=("image registry: ${EXISTING_IMAGE:-agledger/agledger} → ${AGLEDGER_IMAGE}")
-    ;;
-  delete)
-    delete_env_var AGLEDGER_IMAGE "$ENV_FILE"
-    RECONCILE_CHANGES+=("image registry: ${EXISTING_IMAGE} → agledger/agledger")
-    ;;
-esac
-
-# Pin the running stack to the digest that was pulled.
-# compose images resolve `${AGLEDGER_IMAGE_PIN:-agledger/agledger:${AGLEDGER_VERSION}}`,
-# so this makes every container run the exact bytes that arrived, not a
-# floating tag that could be repointed afterwards.
+# Record the release this run installs: the image registry, then the version and
+# the digest pin in one write.
 #
-# Pinning is right on every run. Calling the pin verified is only right on the
-# run that verified it, so the line says which one this was: on a host without
-# cosign the same install prints "Proceeding UNVERIFIED" a few steps earlier,
-# and a reader skimming for the word, or a CI log scraper looking for evidence
-# of supply-chain verification, must not find it here.
-EXISTING_PIN=$(grep -E '^AGLEDGER_IMAGE_PIN=' "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '[:space:]' || true)
-if [[ -n "${AGLEDGER_IMAGE_PIN:-}" ]] && [[ "$EXISTING_PIN" != "$AGLEDGER_IMAGE_PIN" ]]; then
-  upsert_env_var AGLEDGER_IMAGE_PIN "${AGLEDGER_IMAGE_PIN}" "$ENV_FILE"
-  if [[ "${SIGNATURE_VERIFIED:-false}" == "true" ]]; then
-    RECONCILE_CHANGES+=("pinned image to signature-verified digest: ${AGLEDGER_IMAGE_PIN##*@}")
-  else
-    RECONCILE_CHANGES+=("pinned image to UNVERIFIED digest (${UNVERIFIED_REASON:-not verified}): ${AGLEDGER_IMAGE_PIN##*@}")
+# The version is what upgrade.sh reads as the installed one. The registry is
+# recorded because the pin cannot stand in for it: upgrade.sh, finding no
+# AGLEDGER_IMAGE, falls back to `agledger/agledger`, so a private-registry
+# install would skip the registry login on upgrade and pull the next version
+# from Docker Hub, failing outright where Docker Hub is unreachable, and where
+# the same tags exist on both, quietly moving the install off the registry the
+# operator chose.
+#
+# The pin holds the stack to the bytes that were pulled: compose images resolve
+# `${AGLEDGER_IMAGE_PIN:-agledger/agledger:${AGLEDGER_VERSION}}`, so with it
+# every container runs those and not a floating tag that could be repointed
+# afterwards. Pinning is right on every run. Calling the pin verified is only
+# right on the run that verified it, so the line says which one this was: on a
+# host without cosign the same install prints "Proceeding UNVERIFIED" a few
+# steps earlier, and a reader skimming for the word, or a CI log scraper looking
+# for evidence of supply-chain verification, must not find it here.
+#
+# Each change is added to RECONCILE_CHANGES.
+record_installed_release() {
+  local existing_version existing_pin existing_image
+  existing_version="$(get_env_value AGLEDGER_VERSION "$ENV_FILE")"
+  existing_pin="$(get_env_value AGLEDGER_IMAGE_PIN "$ENV_FILE")"
+  existing_image="$(get_env_value AGLEDGER_IMAGE "$ENV_FILE")"
+  case "$(image_line_action "$AGLEDGER_IMAGE" "$existing_image")" in
+    set)
+      upsert_env_var AGLEDGER_IMAGE "${AGLEDGER_IMAGE}" "$ENV_FILE"
+      RECONCILE_CHANGES+=("image registry: ${existing_image:-agledger/agledger} → ${AGLEDGER_IMAGE}")
+      ;;
+    delete)
+      delete_env_var AGLEDGER_IMAGE "$ENV_FILE"
+      RECONCILE_CHANGES+=("image registry: ${existing_image} → agledger/agledger")
+      ;;
+  esac
+  [[ "$existing_version" != "$AGLEDGER_VERSION" || "$existing_pin" != "${AGLEDGER_IMAGE_PIN:-}" ]] || return 0
+  write_env_release "$AGLEDGER_VERSION" "${AGLEDGER_IMAGE_PIN:-}" "$ENV_FILE" \
+    || fatal "Could not rewrite ${ENV_FILE} to name ${AGLEDGER_VERSION}. Free the disk or fix the permissions on ${COMPOSE_DIR} and re-run."
+  if [[ -z "$existing_version" ]]; then
+    RECONCILE_CHANGES+=("added AGLEDGER_VERSION=${AGLEDGER_VERSION}")
+  elif [[ "$existing_version" != "$AGLEDGER_VERSION" ]]; then
+    RECONCILE_CHANGES+=("updated AGLEDGER_VERSION: ${existing_version} → ${AGLEDGER_VERSION}")
   fi
-elif [[ -z "${AGLEDGER_IMAGE_PIN:-}" ]] && [[ -n "$EXISTING_PIN" ]]; then
-  # This run could not resolve a digest (the ref carries no usable RepoDigest,
-  # either because the registry reported none or because no registry was
-  # reached) but a pin from an earlier install lingers, naming a digest for a
-  # version this run is not installing. Drop it rather than run those bytes.
-  #
-  # Reported, not silent. The pin is the only thing holding the stack to
-  # signature-verified bytes, so dropping it back to a floating tag is a
-  # security-relevant change to what the containers run, and an operator
-  # reading the summary has to be told it happened. The containers themselves
-  # follow at the start step: the ref string is part of the service definition,
-  # so swapping a digest ref for a tag moves the config hash and compose
-  # recreates on that. NOT on the image comparison, which sees no change here
-  # because the tag and the digest it was pinned to resolve to the same image
-  # id.
-  delete_env_var AGLEDGER_IMAGE_PIN "$ENV_FILE"
-  RECONCILE_CHANGES+=("dropped the image digest pin (no digest resolved this run); containers now follow the ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} tag")
-  warn "No image digest could be resolved, so ${ENV_FILE} no longer pins one."
-  warn "The stack follows the ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} tag, which can be repointed after verification."
+  if [[ -n "${AGLEDGER_IMAGE_PIN:-}" && "$existing_pin" != "$AGLEDGER_IMAGE_PIN" ]]; then
+    if [[ "${SIGNATURE_VERIFIED:-false}" == "true" ]]; then
+      RECONCILE_CHANGES+=("pinned image to signature-verified digest: ${AGLEDGER_IMAGE_PIN##*@}")
+    else
+      RECONCILE_CHANGES+=("pinned image to UNVERIFIED digest (${UNVERIFIED_REASON:-not verified}): ${AGLEDGER_IMAGE_PIN##*@}")
+    fi
+  elif [[ -z "${AGLEDGER_IMAGE_PIN:-}" && -n "$existing_pin" ]]; then
+    # This run could not resolve a digest (the ref carries no usable RepoDigest,
+    # either because the registry reported none or because no registry was
+    # reached) but a pin from an earlier install lingers, naming a digest for a
+    # version this run is not installing. Drop it rather than run those bytes.
+    #
+    # Reported, not silent. The pin is the only thing holding the stack to
+    # signature-verified bytes, so dropping it back to a floating tag is a
+    # security-relevant change to what the containers run, and an operator
+    # reading the summary has to be told it happened. The containers themselves
+    # follow at the start step: the ref string is part of the service definition,
+    # so swapping a digest ref for a tag moves the config hash and compose
+    # recreates on that. NOT on the image comparison, which sees no change here
+    # because the tag and the digest it was pinned to resolve to the same image
+    # id.
+    RECONCILE_CHANGES+=("dropped the image digest pin (no digest resolved this run); containers now follow the ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} tag")
+    warn "No image digest could be resolved, so ${ENV_FILE} no longer pins one."
+    warn "The stack follows the ${AGLEDGER_IMAGE}:${AGLEDGER_VERSION} tag, which can be repointed after verification."
+  fi
+}
+
+# Every compose call from here runs the release this run resolved, whatever .env
+# names: compose reads the environment ahead of the file, and an empty pin falls
+# through to the tag.
+export AGLEDGER_VERSION AGLEDGER_IMAGE AGLEDGER_IMAGE_PIN
+
+# An install that already names a release may have containers running it, and
+# .env is what the next `docker compose up` or upgrade.sh reads. It keeps naming
+# that release until the step that starts the new one, so a run that ends before
+# then leaves it describing what runs. A first install has nothing to describe,
+# and records the release here: .env.example ships `latest`, which a re-run
+# refuses once the file holds a signing key.
+RELEASE_WRITE_DEFERRED=false
+if [[ "$HAS_INSTALL_STATE" == true && -n "$INSTALLED_VERSION" ]]; then
+  RELEASE_WRITE_DEFERRED=true
+else
+  record_installed_release
 fi
 
 # --with-monitoring stands up the collector and Jaeger and points the operator
@@ -1995,7 +2100,12 @@ mint_platform_key() {
   # other readers -- handed init `"postgresql://...` as a hostname, and the run
   # ended "installed, but NOT usable (no platform API key)" with the stack
   # healthy, because compose's own parser had read the same file correctly.
-  init_env=$(mktemp)
+  # Beside .env and not in the system temp directory: it is a copy of every
+  # install secret, and a run killed outright (SIGKILL runs no cleanup) leaves
+  # it behind. Here the next run finds that copy and removes it first.
+  rm -f "${ENV_FILE}".init.??????
+  init_env=$(mktemp "${ENV_FILE}.init.XXXXXX")
+  INIT_ENV_TMP="$init_env"
   dotenv_normalize_file "$ENV_FILE" "$init_env"
 
   # If using bundled postgres and no DATABASE_URL is set, construct one.
@@ -2024,18 +2134,30 @@ mint_platform_key() {
   fi
   chmod 600 "$init_env"
 
+  # The label finds one that a run which could not clean up left unstarted. A
+  # running one is left alone: it ends by itself and `--rm` removes it.
+  local mint_label leftover
+  mint_label="ai.agledger.key-mint=$(compose_project_name)"
+  while IFS= read -r leftover; do
+    [[ -z "$leftover" ]] || docker rm -f "$leftover" >/dev/null 2>&1 || true
+  done < <(docker ps -aq --filter "label=${mint_label}" --filter status=created --filter status=exited --filter status=dead 2>/dev/null || true)
+
   # `--env-file` is the normalized copy of .env, so NODE_OPTIONS set there
   # reaches this container, and init.js runs as a bare `node dist/scripts/init.js`
   # with no permission flags. `-e` overrides `--env-file`, so this clears it for
   # this call; init.js writes .env, which `--permission` would refuse with an
   # ERR_ACCESS_DENIED its EROFS/EACCES fallback does not catch.
+  MINT_CONTAINER="$(compose_project_name)-key-mint-$$"
   init_output=$(docker run --rm \
+    --name "$MINT_CONTAINER" \
+    --label "$mint_label" \
     --env-file "$init_env" \
     -e NODE_OPTIONS= \
     ${CA_ARGS[@]+"${CA_ARGS[@]}"} \
     --network "${compose_network}" \
     "${AGLEDGER_IMAGE_PIN:-${AGLEDGER_IMAGE}:${AGLEDGER_VERSION}}" \
     dist/scripts/init.js --non-interactive 2>&1) || true
+  MINT_CONTAINER=""
   rm -f "$init_env"
 
   # Extract the platform key from output (look for agl_plt_ prefix). `-oE` is
@@ -2068,7 +2190,9 @@ write_platform_key_to_env() {
   # grep -v exits 1 when nothing matches the inverse pattern; that's not an
   # error here. The size guard below catches the case where the filter genuinely
   # produced an empty file (which would wipe a real .env).
-  tmp_env=$(mktemp)
+  # Beside .env, so the `mv` below is a rename within one filesystem and .env
+  # is either the old file or the new one, never part of one.
+  tmp_env=$(mktemp "${ENV_FILE}.XXXXXX")
   grep -vE '^PLATFORM_API_KEY=|^# --- Platform API Key' "$ENV_FILE" > "$tmp_env" || true
   if [[ ! -s "$tmp_env" ]] && [[ -s "$ENV_FILE" ]]; then
     rm -f "$tmp_env"
@@ -2187,6 +2311,14 @@ step "Starting all services"
 # is looping reads `running` whenever the sample lands between deaths, and the
 # restart count taken against this line is what separates that from a container
 # that has been up the whole time.
+if [[ "$RELEASE_WRITE_DEFERRED" == true ]]; then
+  RECONCILE_REPORTED=${#RECONCILE_CHANGES[@]}
+  record_installed_release
+  while (( RECONCILE_REPORTED < ${#RECONCILE_CHANGES[@]} )); do
+    info "Updated .env: ${RECONCILE_CHANGES[RECONCILE_REPORTED]}"
+    RECONCILE_REPORTED=$(( RECONCILE_REPORTED + 1 ))
+  done
+fi
 capture_compose_restart_baseline agledger-api
 if ! "${COMPOSE[@]}" up -d agledger-api --wait \
    || ! all_compose_services_up agledger-api; then
@@ -2402,6 +2534,7 @@ elif [[ "${PREFLIGHT_FAILED:-false}" == true ]]; then
   echo -e "${RED}  AGLedger: installed, but preflight reported FAILING checks${NC}"
   echo -e "${RED}=============================================================================${NC}"
 else
+  INSTALL_FINISHED=true
   echo -e "${GREEN}=============================================================================${NC}"
   echo -e "${GREEN}  AGLedger: Installation Complete${NC}"
   echo -e "${GREEN}=============================================================================${NC}"

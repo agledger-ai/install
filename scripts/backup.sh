@@ -24,7 +24,7 @@ set -euo pipefail
 # their own retention.
 # =============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=lib-compose.sh
 source "${SCRIPT_DIR}/lib-compose.sh"
@@ -88,17 +88,153 @@ build_compose_cmd
 BACKUP_PROJECT="$(compose_project_name)"
 BACKUP_PATH="${BACKUP_ROOT}/${BACKUP_PROJECT}-${TIMESTAMP}"
 
-mkdir -p "${BACKUP_PATH}"
-log "Backup directory: ${BACKUP_PATH}"
+TARBALL="${BACKUP_ROOT}/backup-${BACKUP_PROJECT}-${TIMESTAMP}.tar.gz"
+# Names the process that owns this run's staging directory and unfinished
+# archive, so a later run can tell the leftovers of a killed one from the files
+# of one still going. Beside the staging directory rather than in it, because
+# the archive is made from that directory whole.
+OWNER_FILE="${BACKUP_ROOT}/.${BACKUP_PROJECT}-${TIMESTAMP}.owner"
+
+# Names the running system whose process table a pid belongs to: this boot of
+# this kernel, and the PID namespace where there is one. A hostname does not:
+# cloned machines and containers share theirs. Prints nothing when the system
+# reports no boot id. The first is Linux, the second macOS.
+process_table_id() {
+  local boot
+  boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null || true)"
+  [[ -n "${boot}" ]] || return 0
+  printf '%s%s\n' "${boot}" "$(readlink /proc/self/ns/pid 2>/dev/null || true)"
+}
+
+# What `ps` says of process $1 here: `backup` (it is a backup.sh), `gone`, or
+# `unknown` (another command, or a ps that does not answer about this shell
+# either). -ww, because ps otherwise cuts the command at $COLUMNS, which can
+# fall before the script's name.
+backup_process_state() {
+  local command
+  if command="$(ps -ww -p "$1" -o command= 2>/dev/null)" && [[ -n "${command}" ]]; then
+    if [[ "${command}" == *backup.sh* ]]; then echo backup; else echo unknown; fi
+  elif ps -ww -p "$$" -o command= >/dev/null 2>&1; then
+    echo gone
+  else
+    echo unknown
+  fi
+}
+
+# True when something at or under the paths in $@ was written in the last day.
+written_within_a_day() {
+  [[ -n "$(find "$@" -mmin -1440 2>/dev/null | head -1 || true)" ]]
+}
+
+# Remove what a killed run of this install left: its unpacked dump and its
+# unfinished archive, which a trap cannot remove after SIGKILL or a power loss.
+# Reads only the names a run in progress uses, so a completed archive
+# (`.tar.gz`) is out of its reach, and spells the timestamp out for the reason
+# the retention sweep below does. Before the dump, so the space is free for it.
+sweep_dead_runs() {
+  local digits='[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]'
+  local stamp staging partial owner_file owner_pid owner_table this_table owner_state
+  this_table="$(process_table_id)"
+  while IFS= read -r stamp; do
+    [[ -n "${stamp}" ]] || continue
+    staging="${BACKUP_ROOT}/${BACKUP_PROJECT}-${stamp}"
+    partial="${BACKUP_ROOT}/backup-${BACKUP_PROJECT}-${stamp}.tar.gz.partial"
+    owner_file="${BACKUP_ROOT}/.${BACKUP_PROJECT}-${stamp}.owner"
+    if [[ -f "${owner_file}" ]]; then
+      owner_pid="" owner_table="" owner_state=unknown
+      read -r owner_pid owner_table _ < "${owner_file}" 2>/dev/null || true
+      # Only a pid of this process table can be asked about here. Any other is
+      # of another host sharing this directory, another container, or an
+      # earlier boot.
+      if [[ -n "${this_table}" && "${owner_table}" == "${this_table}" && "${owner_pid}" =~ ^[0-9]+$ ]]; then
+        owner_state="$(backup_process_state "${owner_pid}")"
+      fi
+      [[ "${owner_state}" != backup ]] || continue
+      # A live run writes to one of these the whole time.
+      if [[ "${owner_state}" != gone ]] && written_within_a_day "${owner_file}" "${staging}" "${partial}"; then
+        continue
+      fi
+    elif [[ -f "${partial}" ]]; then
+      # No owner recorded, and an unfinished archive beside it or alone.
+      written_within_a_day "${staging}" "${partial}" && continue
+    else
+      # A directory alone is also what unpacking an archive here leaves.
+      log "NOTE: ${staging} is an unpacked backup that no owner file names a run for, so it is left alone."
+      log "      It holds a dump of the whole database. Delete it if you did not unpack it yourself."
+      continue
+    fi
+    if [[ -f "${BACKUP_ROOT}/backup-${BACKUP_PROJECT}-${stamp}.tar.gz" ]]; then
+      # The archive was finished, so the directory of its name may be one
+      # somebody unpacked it into.
+      rm -f "${partial}" "${owner_file}" \
+        || log "WARN: could not remove ${partial} or ${owner_file}, left by a run that ended before it cleaned up."
+      [[ ! -e "${staging}" ]] \
+        || log "NOTE: ${staging} is left alone: its archive is complete, so it may have been unpacked from it. It holds a dump of the whole database."
+      continue
+    fi
+    if rm -rf "${staging}" "${partial}" "${owner_file}"; then
+      log "Removed what an unfinished run left behind: ${BACKUP_PROJECT}-${stamp}"
+    else
+      log "WARN: could not remove all of what an unfinished run left behind (${BACKUP_PROJECT}-${stamp} in ${BACKUP_ROOT}). It can hold a dump of the whole database."
+    fi
+  done < <(
+    cd "${BACKUP_ROOT}" 2>/dev/null || exit 0
+    # shellcheck disable=SC2231  # ${digits} is a glob on purpose
+    for name in "${BACKUP_PROJECT}"-${digits} ".${BACKUP_PROJECT}"-${digits}.owner "backup-${BACKUP_PROJECT}"-${digits}.tar.gz.partial; do
+      [[ -e "${name}" && ! -L "${name}" ]] || continue
+      name="${name%.owner}"
+      name="${name%.tar.gz.partial}"
+      printf '%s\n' "${name: -17}"
+    done | sort -u
+  )
+}
 
 # The staging directory only ever holds the files the tarball is made from, and
 # the tarball is the product, so every exit removes the directory (a failed run
 # leaves no empty one) along with the CA copy taken out of the image.
 on_backup_exit() {
+  # A dropped terminal sends more than one HUP. A second signal here would end
+  # the script with the files below still on disk.
+  trap '' INT TERM HUP PIPE
+  set +e
   rm -rf "${BACKUP_PATH}"
+  # An archive that was not finished: it never takes the name a restore or the
+  # retention sweep reads.
+  [[ -n "${TARBALL_PARTIAL:-}" ]] && rm -f "${TARBALL_PARTIAL}"
+  rm -f "${CLOCK_ERR_FILE:-}" "${RECORD_ERR_FILE:-}"
   pg_root_cert_cleanup
+  # Last, so a run killed inside this handler is still known to be dead.
+  rm -f "${OWNER_FILE}"
 }
 trap on_backup_exit EXIT
+
+# INT, TERM and HUP all end the run through `exit`, so the EXIT trap removes
+# this run's files. The archive takes its own name only when it is complete, so
+# that name answers whether there is a backup. PIPE is ignored from here on: the
+# terminal or the reader of a piped run may be gone, and a failed write must not
+# end the script before the EXIT trap has run.
+handle_signal() {
+  trap '' INT TERM HUP PIPE
+  set +e
+  if [[ -f "${TARBALL}" ]]; then
+    log "Backup interrupted ($1) after its archive was complete: ${TARBALL}"
+    log "  The steps after it (recording it in the database, removing archives past --keep) may not have run."
+  else
+    log "Backup interrupted ($1). No backup was kept."
+  fi
+  exit "$2"
+}
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
+trap 'handle_signal HUP 129' HUP
+
+mkdir -p "${BACKUP_ROOT}"
+sweep_dead_runs
+# The hostname is for a person reading the file; the sweep compares the first two.
+OWNER_TABLE="$(process_table_id)"
+printf '%s %s %s\n' "$$" "${OWNER_TABLE:--}" "$(uname -n)" > "${OWNER_FILE}"
+mkdir -p "${BACKUP_PATH}"
+log "Backup directory: ${BACKUP_PATH}"
 
 # --- PostgreSQL backup ---
 
@@ -251,9 +387,19 @@ log "Recorded install metadata (version, image pin, project)."
 
 # --- Create tarball ---
 
-TARBALL="${BACKUP_ROOT}/backup-${BACKUP_PROJECT}-${TIMESTAMP}.tar.gz"
 log "Creating tarball: ${TARBALL}"
-tar -czf "${TARBALL}" -C "${BACKUP_ROOT}" "${BACKUP_PROJECT}-${TIMESTAMP}/"
+# Written under another name and renamed when complete, so an interrupted run
+# or a full disk leaves no truncated archive for the retention sweep to count.
+TARBALL_PARTIAL="${TARBALL}.partial"
+tar -czf "${TARBALL_PARTIAL}" -C "${BACKUP_ROOT}" "${BACKUP_PROJECT}-${TIMESTAMP}/"
+mv "${TARBALL_PARTIAL}" "${TARBALL}"
+TARBALL_PARTIAL=""
+
+# upgrade.sh names a file here to be told which archive this run wrote. The
+# newest one in the directory can be another run's.
+if [[ -n "${BACKUP_ARCHIVE_NAME_FILE:-}" ]]; then
+  basename "${TARBALL}" > "${BACKUP_ARCHIVE_NAME_FILE}" || log "WARN: could not write the archive's name to ${BACKUP_ARCHIVE_NAME_FILE}."
+fi
 
 TARBALL_SIZE=$(du -sh "${TARBALL}" | cut -f1)
 
@@ -305,7 +451,15 @@ log "Retaining last ${KEEP} backups for project ${BACKUP_PROJECT}..."
 # pipeline and `set -e` turns into a failed run: a BACKUP_DIR carrying a glob
 # metacharacter would report "Backup failed" to upgrade.sh, and abort the
 # upgrade, over a backup that is sitting on disk and complete.
+#
+# The archive upgrade.sh recorded is kept however old it is: it is the way back
+# to the version in the rollback marker. It counts toward KEEP like any other.
+PRE_UPGRADE_ARCHIVE="$(BACKUP_DIR="${BACKUP_ROOT}" pre_upgrade_backup_field archive)"
 { ls -1t "${BACKUP_ROOT}/backup-${BACKUP_PROJECT}"-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].tar.gz 2>/dev/null || true; } | tail -n +$((KEEP + 1)) | while read -r old; do
+  if [[ "$(basename "${old}")" == "${PRE_UPGRADE_ARCHIVE}" ]]; then
+    log "Keeping the last upgrade's pre-upgrade backup: $(basename "${old}")"
+    continue
+  fi
   log "Removing old backup: $(basename "${old}")"
   rm -f "${old}"
 done
